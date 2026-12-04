@@ -39,9 +39,12 @@
   let detecting = $state(false);
   let hardwareInfo = $state<GpuStats | null>(null);
 
+  let clearStoredToken = $state(false);
+
   $effect(() => {
     if (openModal && dialogEl && !dialogEl.open) {
-      draft = { ...settings };
+      draft = { ...settings, hf_token: '' };
+      clearStoredToken = false;
       hardwareInfo = null;
       dialogEl.showModal();
       queueMicrotask(() => firstInputEl?.focus());
@@ -95,7 +98,10 @@
     e.preventDefault();
     saving = true;
     try {
-      const updated = await backendApi.saveSettings(draft);
+      const updated = await backendApi.saveSettings({
+        ...draft,
+        clear_hf_token: clearStoredToken && !draft.hf_token.trim(),
+      });
       onSaved(updated);
       onNotify('Configuración guardada');
       onClose();
@@ -231,9 +237,19 @@
             id="cfg-hf"
             type="password"
             bind:value={draft.hf_token}
-            placeholder={draft.hf_token_detected ? 'Detectado en entorno/caché' : 'hf_...'}
+            placeholder={draft.hf_token_configured
+              ? 'Guardado (dejar vacío para conservar)'
+              : draft.hf_token_detected
+                ? 'Detectado en entorno/caché'
+                : 'hf_...'}
             class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
           />
+          {#if draft.hf_token_configured}
+            <label class="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+              <input type="checkbox" bind:checked={clearStoredToken} class="rounded" />
+              Eliminar token guardado al guardar
+            </label>
+          {/if}
         </div>
         <div>
           <label for="cfg-python" class="mb-1 block font-medium text-slate-300">

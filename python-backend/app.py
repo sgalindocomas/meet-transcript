@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import signal
@@ -8,11 +9,11 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from config import AppSettings, load_settings, resolve_hf_token, save_settings
@@ -132,10 +133,43 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Meet Transcript WhisperX Backend", lifespan=lifespan)
 
+ALLOWED_ORIGINS = [
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+]
+
+API_TOKEN = os.environ.get("MEET_TRANSCRIPT_API_TOKEN", "").strip()
+
+
+def _is_valid_token(candidate: Optional[str]) -> bool:
+    if not API_TOKEN:
+        return True
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.strip(), API_TOKEN)
+
+
+@app.middleware("http")
+async def verify_local_api_token(request: Request, call_next):
+    if API_TOKEN and request.method != "OPTIONS" and request.url.path != "/health":
+        header_tok = request.headers.get("x-api-token")
+        if not header_tok:
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                header_tok = auth[7:]
+        query_tok = request.query_params.get("token")
+        if not (_is_valid_token(header_tok) or _is_valid_token(query_tok)):
+            return JSONResponse(status_code=401, content={"detail": "No autorizado"})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -182,9 +216,21 @@ class OffsetRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    fmt: str = "txt"
+    fmt: Literal["txt", "md", "srt"] = "txt"
     include_timestamps: bool = False
     output_dir: Optional[str] = None
+
+
+class SettingsUpdateRequest(AppSettings):
+    clear_hf_token: bool = False
+
+
+def _serialize_settings(settings: AppSettings) -> Dict[str, Any]:
+    data = settings.model_dump()
+    data["hf_token_configured"] = bool(settings.hf_token.strip())
+    data["hf_token_detected"] = bool(resolve_hf_token(settings))
+    data["hf_token"] = ""
+    return data
 
 
 @app.get("/health")
@@ -202,21 +248,22 @@ def health() -> Dict[str, Any]:
 @app.get("/settings")
 def get_settings() -> Dict[str, Any]:
     settings = load_settings()
-    data = settings.model_dump()
-    data["hf_token_detected"] = bool(resolve_hf_token(settings))
-    return data
+    return _serialize_settings(settings)
 
 
 @app.put("/settings")
-def update_settings(payload: AppSettings) -> Dict[str, Any]:
-    saved = save_settings(payload)
+def update_settings(payload: SettingsUpdateRequest) -> Dict[str, Any]:
+    raw = payload.model_dump(exclude={"clear_hf_token"})
+    if payload.clear_hf_token:
+        raw["hf_token"] = ""
+    elif not payload.hf_token.strip():
+        raw["hf_token"] = load_settings().hf_token
+    saved = save_settings(AppSettings(**raw))
     if saved.watch_folder:
         folder_watcher.start(saved.input_dir)
     else:
         folder_watcher.stop()
-    data = saved.model_dump()
-    data["hf_token_detected"] = bool(resolve_hf_token(saved))
-    return data
+    return _serialize_settings(saved)
 
 
 @app.get("/gpu")
@@ -238,14 +285,12 @@ def apply_recommended_hardware() -> Dict[str, Any]:
     settings.compute_type = str(rec.get("compute_type") or settings.compute_type)
     settings.batch_size = int(rec.get("batch_size") or settings.batch_size)
     saved = save_settings(settings)
-    data = saved.model_dump()
-    data["hf_token_detected"] = bool(resolve_hf_token(saved))
-    return {"settings": data, "hardware": snap}
+    return {"settings": _serialize_settings(saved), "hardware": snap}
 
 
 @app.post("/jobs")
 def create_transcription_job(req: TranscribeRequest) -> Dict[str, Any]:
-    if not Path(req.audio_path).exists():
+    if not Path(req.audio_path).is_file():
         raise HTTPException(status_code=404, detail=f"Archivo de audio no encontrado: {req.audio_path}")
 
     settings = load_settings()
@@ -413,6 +458,10 @@ def shutdown() -> Dict[str, Any]:
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
+    ws_token = ws.query_params.get("token") or ws.headers.get("x-api-token")
+    if not _is_valid_token(ws_token):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     ws_clients.add(ws)
     try:

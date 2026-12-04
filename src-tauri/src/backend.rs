@@ -15,12 +15,27 @@ pub struct BackendInfo {
     pub url: String,
     pub port: u16,
     pub managed: bool,
+    pub api_token: Option<String>,
+}
+
+fn generate_api_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut out = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
 }
 
 pub struct BackendState {
     child: Mutex<Option<Child>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     pub port: u16,
+    pub api_token: String,
 }
 
 impl BackendState {
@@ -29,6 +44,7 @@ impl BackendState {
             child: Mutex::new(None),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             port,
+            api_token: generate_api_token(),
         }
     }
 
@@ -71,8 +87,8 @@ impl BackendState {
             if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                 let req = format!(
-                    "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    self.port
+                    "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-API-Token: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    self.port, self.api_token
                 );
                 let _ = stream.write_all(req.as_bytes());
                 let _ = stream.flush();
@@ -336,6 +352,11 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
                 url,
                 port: state.port,
                 managed,
+                api_token: if managed {
+                    Some(state.api_token.clone())
+                } else {
+                    None
+                },
             });
         }
     }
@@ -396,6 +417,7 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
             .current_dir(&backend_dir)
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("MEET_TRANSCRIPT_API_TOKEN", &state.api_token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -456,6 +478,7 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
                     url,
                     port: state.port,
                     managed: true,
+                    api_token: Some(state.api_token.clone()),
                 });
             }
             let status_code = resp.status();

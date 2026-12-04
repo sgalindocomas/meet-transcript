@@ -4,6 +4,7 @@ export interface BackendInfo {
   url: string;
   port: number;
   managed: boolean;
+  api_token?: string | null;
 }
 
 export interface HardwareRecommendation {
@@ -134,7 +135,9 @@ export interface AppSettings {
   txt_include_timestamps: boolean;
   min_speakers: number | null;
   max_speakers: number | null;
+  hf_token_configured?: boolean;
   hf_token_detected?: boolean;
+  clear_hf_token?: boolean;
   onboarding_completed?: boolean;
 }
 

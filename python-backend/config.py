@@ -108,6 +108,11 @@ def save_settings(settings: AppSettings) -> AppSettings:
         settings.model_dump_json(indent=2),
         encoding="utf-8",
     )
+    if os.name == "posix":
+        try:
+            os.chmod(SETTINGS_FILE, 0o600)
+        except OSError:
+            pass
     return settings
 
 

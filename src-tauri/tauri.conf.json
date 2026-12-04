@@ -20,10 +20,10 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' http://127.0.0.1:* blob:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; font-src 'self' data:;",
       "assetProtocol": {
-        "enable": true,
-        "scope": ["$HOME/**", "$TEMP/**", "$APPDATA/**", "$LOCALDATA/**"]
+        "enable": false,
+        "scope": []
       }
     }
   },

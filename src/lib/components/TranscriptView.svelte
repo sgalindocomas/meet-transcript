@@ -11,7 +11,7 @@
     Trash2,
     Users,
   } from '@lucide/svelte';
-  import { backendApi, getBaseUrl } from '../api';
+  import { backendApi, getBaseUrl, withApiToken } from '../api';
   import { formatDateShort, formatDuration, formatRecordingMode, speakerPalette } from '../format';
   import type { AppSettings, SessionDetail, Speaker } from '../types';
 
@@ -58,7 +58,7 @@
     return map;
   });
 
-  const audioUrl = $derived(`${getBaseUrl()}/sessions/${session.id}/audio?track=${audioTrack}`);
+  const audioUrl = $derived(withApiToken(`${getBaseUrl()}/sessions/${session.id}/audio?track=${audioTrack}`));
 
   const filteredSegments = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();

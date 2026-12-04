@@ -12,14 +12,26 @@ import type {
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:8765';
+let apiToken: string | null = null;
 
 export function getBaseUrl(): string {
   return baseUrl;
 }
 
+export function getApiToken(): string | null {
+  return apiToken;
+}
+
+export function withApiToken(url: string): string {
+  if (!apiToken) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(apiToken)}`;
+}
+
 export async function initBackend(): Promise<BackendInfo> {
   const info = await invoke<BackendInfo>('get_backend_info');
   baseUrl = info.url;
+  apiToken = info.api_token ?? null;
   return info;
 }
 
@@ -41,10 +53,17 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15000);
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiToken) {
+      headers['X-API-Token'] = apiToken;
+    }
     const res = await fetch(`${baseUrl}${path}`, {
-      headers: { 'Content-Type': 'application/json' },
-      signal: init?.signal ?? controller.signal,
       ...init,
+      headers: {
+        ...headers,
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+      signal: init?.signal ?? controller.signal,
     });
     if (!res.ok) {
       const text = await res.text();

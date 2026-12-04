@@ -9,7 +9,7 @@
     Settings,
     X,
   } from '@lucide/svelte';
-  import { backendApi, getBackendLogs, getBaseUrl, initBackend, tauriSetup } from './lib/api';
+  import { backendApi, getBackendLogs, getBaseUrl, initBackend, tauriSetup, withApiToken } from './lib/api';
   import { formatDateShort, formatDuration } from './lib/format';
   import type {
     AppSettings,
@@ -97,7 +97,7 @@
     await refreshAll();
     backendReady = true;
 
-    const wsUrl = getBaseUrl().replace('http://', 'ws://') + '/ws';
+    const wsUrl = withApiToken(getBaseUrl().replace('http://', 'ws://') + '/ws');
     const connectWs = () => {
       if (wsDisposed) return;
       activeWs = new WebSocket(wsUrl);

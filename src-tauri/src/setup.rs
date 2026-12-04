@@ -194,7 +194,13 @@ fn write_settings_json(map: &serde_json::Map<String, serde_json::Value>) -> Resu
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let formatted = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, formatted).map_err(|e| e.to_string())
+    std::fs::write(&path, formatted).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn has_hf_token_in_env_or_cache(settings_map: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -360,14 +366,14 @@ async fn ensure_uv(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Error leyendo descarga de uv: {}", e))?;
 
     let archive_name = if cfg!(target_os = "windows") {
-        "uv-download.zip"
+        ".uv-download.zip"
     } else {
-        "uv-download.tar.gz"
+        ".uv-download.tar.gz"
     };
-    let archive_path = std::env::temp_dir().join(archive_name);
+    let archive_path = bin_dir.join(archive_name);
     std::fs::write(&archive_path, &bytes).map_err(|e| e.to_string())?;
 
-    if cfg!(target_os = "windows") {
+    let extract_res: Result<(), String> = if cfg!(target_os = "windows") {
         let mut tar_cmd = Command::new("tar.exe");
         tar_cmd
             .arg("-xf")
@@ -378,20 +384,26 @@ async fn ensure_uv(app: &AppHandle) -> Result<PathBuf, String> {
         let tar_ok = tar_cmd.status().map(|s| s.success()).unwrap_or(false);
 
         if !tar_ok {
-            let ps_script = format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                archive_path.display(),
-                bin_dir.display()
-            );
             let mut ps_cmd = Command::new("powershell");
-            ps_cmd.args(["-NoProfile", "-Command", &ps_script]);
+            ps_cmd
+                .env("UV_ARCHIVE_PATH", &archive_path)
+                .env("UV_DEST_DIR", &bin_dir)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $env:UV_ARCHIVE_PATH -DestinationPath $env:UV_DEST_DIR -Force",
+                ]);
             apply_no_window(&mut ps_cmd);
             let ps_status = ps_cmd
                 .status()
                 .map_err(|e| format!("No se pudo descomprimir uv: {}", e))?;
             if !ps_status.success() {
-                return Err("Error extrayendo uv.exe".to_string());
+                Err("Error extrayendo uv.exe".to_string())
+            } else {
+                Ok(())
             }
+        } else {
+            Ok(())
         }
     } else {
         let status = Command::new("tar")
@@ -403,11 +415,14 @@ async fn ensure_uv(app: &AppHandle) -> Result<PathBuf, String> {
             .status()
             .map_err(|e| format!("Error extrayendo uv: {}", e))?;
         if !status.success() {
-            return Err("No se pudo extraer uv.tar.gz".to_string());
+            Err("No se pudo extraer uv.tar.gz".to_string())
+        } else {
+            Ok(())
         }
-    }
+    };
 
     let _ = std::fs::remove_file(&archive_path);
+    extract_res?;
     let target_uv = bin_dir.join(uv_binary_name());
     if !target_uv.exists() {
         // Check nested directory in case archive wrapped a folder

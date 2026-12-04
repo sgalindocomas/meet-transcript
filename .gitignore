@@ -1,6 +1,9 @@
 node_modules/
 dist/
 src-tauri/target/
-python-backend/__pycache__/
-python-backend/*.pyc
+**/__pycache__/
+**/*.pyc
+*.log
+.env
+.env.*
 .DS_Store
