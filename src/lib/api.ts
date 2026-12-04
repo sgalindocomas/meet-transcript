@@ -1,0 +1,121 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppSettings,
+  AudioDevicesResponse,
+  BackendInfo,
+  GpuStats,
+  RecordingMode,
+  RecordingResult,
+  SessionDetail,
+  SessionSummary,
+  SetupStatus,
+} from './types';
+
+let baseUrl = 'http://127.0.0.1:8765';
+
+export function getBaseUrl(): string {
+  return baseUrl;
+}
+
+export async function initBackend(): Promise<BackendInfo> {
+  const info = await invoke<BackendInfo>('get_backend_info');
+  baseUrl = info.url;
+  return info;
+}
+
+export const tauriSetup = {
+  getStatus: () => invoke<SetupStatus>('get_setup_status'),
+  installPythonBackend: () => invoke<string>('install_python_backend'),
+  saveOnboardingPrefs: (params: {
+    hfToken: string | null;
+    localSpeakerName: string | null;
+    onboardingCompleted: boolean;
+  }) => invoke<void>('save_onboarding_prefs', params),
+};
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${baseUrl}${path}`, {
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const tauriAudio = {
+  listDevices: () => invoke<AudioDevicesResponse>('list_audio_devices'),
+  startPreview: (micSource: string | null, sysSource: string | null) =>
+    invoke<void>('start_audio_preview', { micSource, sysSource }),
+  stopPreview: () => invoke<void>('stop_audio_preview'),
+  startRecording: (params: {
+    title: string;
+    mode: RecordingMode;
+    outputDir: string;
+    micSource: string | null;
+    sysSource: string | null;
+  }) => invoke<void>('start_recording', params),
+  pauseRecording: (paused: boolean) => invoke<boolean>('pause_recording', { paused }),
+  stopRecording: () => invoke<RecordingResult>('stop_recording'),
+};
+
+export const backendApi = {
+  health: () => req<{ ok: boolean; watcher_active: boolean; hf_token_configured: boolean; gpu: GpuStats }>('/health'),
+  hardware: () => req<GpuStats>('/hardware'),
+  applyRecommendedHardware: () =>
+    req<{ settings: AppSettings; hardware: GpuStats }>('/hardware/apply-recommended', { method: 'POST' }),
+  getSettings: () => req<AppSettings>('/settings'),
+  saveSettings: (settings: AppSettings) =>
+    req<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  listSessions: () => req<SessionSummary[]>('/sessions'),
+  getSession: (id: string) => req<SessionDetail>(`/sessions/${id}`),
+  createJob: (payload: {
+    title: string;
+    mode: string;
+    audio_path: string;
+    mic_audio_path?: string | null;
+    system_audio_path?: string | null;
+    language?: string;
+    model?: string;
+    batch_size?: number;
+    diarize?: boolean;
+    min_speakers?: number | null;
+    max_speakers?: number | null;
+  }) => req<SessionSummary>('/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  cancelJob: (id: string) => req<{ ok: boolean }>(`/jobs/${id}/cancel`, { method: 'POST' }),
+  renameSession: (id: string, title: string) =>
+    req<SessionDetail>(`/sessions/${id}/title`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  renameSpeaker: (id: string, speaker_id: string, display_name: string) =>
+    req<SessionDetail>(`/sessions/${id}/speakers/rename`, {
+      method: 'POST',
+      body: JSON.stringify({ speaker_id, display_name }),
+    }),
+  mergeSpeakers: (id: string, source_speaker_id: string, target_speaker_id: string) =>
+    req<SessionDetail>(`/sessions/${id}/speakers/merge`, {
+      method: 'POST',
+      body: JSON.stringify({ source_speaker_id, target_speaker_id }),
+    }),
+  reassignSegmentSpeaker: (id: string, segmentId: number, speaker_id: string) =>
+    req<SessionDetail>(`/sessions/${id}/segments/${segmentId}/speaker`, {
+      method: 'PATCH',
+      body: JSON.stringify({ speaker_id }),
+    }),
+  updateSegmentText: (id: string, segmentId: number, text: string) =>
+    req<SessionDetail>(`/sessions/${id}/segments/${segmentId}/text`, {
+      method: 'PATCH',
+      body: JSON.stringify({ text }),
+    }),
+  applyOffset: (id: string, offset_ms: number) =>
+    req<SessionDetail>(`/sessions/${id}/offset`, {
+      method: 'POST',
+      body: JSON.stringify({ offset_ms }),
+    }),
+  exportSession: (id: string, fmt: 'txt' | 'md' | 'srt', include_timestamps: boolean, output_dir?: string) =>
+    req<{ ok: boolean; path: string }>(`/sessions/${id}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ fmt, include_timestamps, output_dir }),
+    }),
+  deleteSession: (id: string) => req<{ ok: boolean }>(`/sessions/${id}`, { method: 'DELETE' }),
+};

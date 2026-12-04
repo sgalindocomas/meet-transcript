@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import sys
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel
+
+from config import AppSettings, load_settings, resolve_hf_token, save_settings
+from db import TranscriptDB
+from exporter import export_to_directory, render_transcript
+from gpu import GpuMonitor
+from hardware import ensure_ffmpeg_in_path
+from pipeline import TranscriptionJob, WhisperXWorker
+from watcher import FolderWatcher
+
+
+db = TranscriptDB()
+gpu_monitor = GpuMonitor()
+ws_clients: Set[WebSocket] = set()
+main_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def broadcast_threadsafe(payload: Dict[str, Any]) -> None:
+    if main_loop is None or not ws_clients:
+        return
+    message = json.dumps(payload, ensure_ascii=False)
+
+    async def _send_all() -> None:
+        stale: List[WebSocket] = []
+        for ws in list(ws_clients):
+            try:
+                await ws.send_text(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            ws_clients.discard(ws)
+
+    asyncio.run_coroutine_threadsafe(_send_all(), main_loop)
+
+
+worker = WhisperXWorker(db=db, broadcast_fn=broadcast_threadsafe)
+
+
+def _resolve_model_for_display(requested: str) -> str:
+    if requested and requested != "auto":
+        return requested
+    snap = gpu_monitor.snapshot()
+    rec = snap.get("recommended") or {}
+    return str(rec.get("model") or "small")
+
+
+def _enqueue_watched_file(audio_path: Path) -> None:
+    settings = load_settings()
+    model_name = _resolve_model_for_display(settings.model)
+    session = db.create_session(
+        title=audio_path.stem,
+        mode="imported",
+        audio_path=str(audio_path),
+        language=settings.language,
+        model=model_name,
+    )
+    broadcast_threadsafe({"type": "session_created", "session": session})
+    worker.enqueue(
+        TranscriptionJob(
+            session_id=session["id"],
+            audio_path=str(audio_path),
+            mode="imported",
+            language=settings.language,
+            model=settings.model,
+            batch_size=settings.batch_size,
+            compute_type=settings.compute_type,
+            diarize=True,
+            min_speakers=settings.min_speakers,
+            max_speakers=settings.max_speakers,
+            local_speaker_name=settings.local_speaker_name,
+            move_to_processed_dir=settings.processed_dir,
+        )
+    )
+
+
+folder_watcher = FolderWatcher(on_new_audio=_enqueue_watched_file)
+
+
+async def _gpu_telemetry_loop() -> None:
+    while True:
+        try:
+            if ws_clients:
+                snap = gpu_monitor.snapshot()
+                msg = json.dumps({"type": "gpu_stats", "data": snap}, ensure_ascii=False)
+                stale: List[WebSocket] = []
+                for ws in list(ws_clients):
+                    try:
+                        await ws.send_text(msg)
+                    except Exception:
+                        stale.append(ws)
+                for ws in stale:
+                    ws_clients.discard(ws)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+        await asyncio.sleep(0.8)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global main_loop
+    main_loop = asyncio.get_running_loop()
+    ensure_ffmpeg_in_path()
+    settings = load_settings()
+    if settings.watch_folder:
+        folder_watcher.start(settings.input_dir)
+    gpu_task = asyncio.create_task(_gpu_telemetry_loop())
+    try:
+        yield
+    finally:
+        gpu_task.cancel()
+        folder_watcher.stop()
+        worker.stop()
+        gpu_monitor.shutdown()
+
+
+app = FastAPI(title="Meet Transcript WhisperX Backend", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class TranscribeRequest(BaseModel):
+    title: str
+    mode: str = "imported"  # mic_only | mixed_single | dual_track | imported
+    audio_path: str
+    mic_audio_path: Optional[str] = None
+    system_audio_path: Optional[str] = None
+    language: Optional[str] = None
+    model: Optional[str] = None
+    batch_size: Optional[int] = None
+    diarize: bool = True
+    min_speakers: Optional[int] = None
+    max_speakers: Optional[int] = None
+
+
+class RenameSessionRequest(BaseModel):
+    title: str
+
+
+class RenameSpeakerRequest(BaseModel):
+    speaker_id: str
+    display_name: str
+
+
+class MergeSpeakersRequest(BaseModel):
+    source_speaker_id: str
+    target_speaker_id: str
+
+
+class ReassignSegmentRequest(BaseModel):
+    speaker_id: str
+
+
+class UpdateSegmentTextRequest(BaseModel):
+    text: str
+
+
+class OffsetRequest(BaseModel):
+    offset_ms: int
+
+
+class ExportRequest(BaseModel):
+    fmt: str = "txt"
+    include_timestamps: bool = False
+    output_dir: Optional[str] = None
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    settings = load_settings()
+    return {
+        "ok": True,
+        "pid": os.getpid(),
+        "watcher_active": folder_watcher.active,
+        "hf_token_configured": bool(resolve_hf_token(settings)),
+        "gpu": gpu_monitor.snapshot(),
+    }
+
+
+@app.get("/settings")
+def get_settings() -> Dict[str, Any]:
+    settings = load_settings()
+    data = settings.model_dump()
+    data["hf_token_detected"] = bool(resolve_hf_token(settings))
+    return data
+
+
+@app.put("/settings")
+def update_settings(payload: AppSettings) -> Dict[str, Any]:
+    saved = save_settings(payload)
+    if saved.watch_folder:
+        folder_watcher.start(saved.input_dir)
+    else:
+        folder_watcher.stop()
+    data = saved.model_dump()
+    data["hf_token_detected"] = bool(resolve_hf_token(saved))
+    return data
+
+
+@app.get("/gpu")
+def get_gpu() -> Dict[str, Any]:
+    return gpu_monitor.snapshot()
+
+
+@app.get("/hardware")
+def get_hardware() -> Dict[str, Any]:
+    return gpu_monitor.snapshot()
+
+
+@app.post("/hardware/apply-recommended")
+def apply_recommended_hardware() -> Dict[str, Any]:
+    snap = gpu_monitor.snapshot()
+    rec = snap.get("recommended") or {}
+    settings = load_settings()
+    settings.model = str(rec.get("model") or settings.model)
+    settings.compute_type = str(rec.get("compute_type") or settings.compute_type)
+    settings.batch_size = int(rec.get("batch_size") or settings.batch_size)
+    saved = save_settings(settings)
+    data = saved.model_dump()
+    data["hf_token_detected"] = bool(resolve_hf_token(saved))
+    return {"settings": data, "hardware": snap}
+
+
+@app.post("/jobs")
+def create_transcription_job(req: TranscribeRequest) -> Dict[str, Any]:
+    if not Path(req.audio_path).exists():
+        raise HTTPException(status_code=404, detail=f"Archivo de audio no encontrado: {req.audio_path}")
+
+    settings = load_settings()
+    language = req.language or settings.language
+    requested_model = req.model or settings.model
+    display_model = _resolve_model_for_display(requested_model)
+    batch_size = req.batch_size if req.batch_size is not None else settings.batch_size
+
+    session = db.create_session(
+        title=req.title.strip() or Path(req.audio_path).stem,
+        mode=req.mode,
+        audio_path=req.audio_path,
+        mic_audio_path=req.mic_audio_path,
+        system_audio_path=req.system_audio_path,
+        language=language,
+        model=display_model,
+    )
+    broadcast_threadsafe({"type": "session_created", "session": session})
+
+    worker.enqueue(
+        TranscriptionJob(
+            session_id=session["id"],
+            audio_path=req.audio_path,
+            mode=req.mode,
+            mic_audio_path=req.mic_audio_path,
+            system_audio_path=req.system_audio_path,
+            language=language,
+            model=requested_model,
+            batch_size=batch_size,
+            compute_type=settings.compute_type,
+            diarize=req.diarize,
+            min_speakers=req.min_speakers if req.min_speakers is not None else settings.min_speakers,
+            max_speakers=req.max_speakers if req.max_speakers is not None else settings.max_speakers,
+            local_speaker_name=settings.local_speaker_name,
+        )
+    )
+    return session
+
+
+@app.post("/jobs/{session_id}/cancel")
+def cancel_job(session_id: str) -> Dict[str, Any]:
+    worker.cancel(session_id)
+    return {"ok": True}
+
+
+@app.get("/sessions")
+def list_sessions() -> List[Dict[str, Any]]:
+    return db.list_sessions()
+
+
+@app.get("/sessions/{session_id}")
+def get_session(session_id: str) -> Dict[str, Any]:
+    detail = db.get_session_detail(session_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    return detail
+
+
+@app.patch("/sessions/{session_id}/title")
+def rename_session(session_id: str, req: RenameSessionRequest) -> Dict[str, Any]:
+    if not db.rename_session(session_id, req.title):
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    return db.get_session_detail(session_id)  # type: ignore[return-value]
+
+
+@app.post("/sessions/{session_id}/speakers/rename")
+def rename_speaker(session_id: str, req: RenameSpeakerRequest) -> Dict[str, Any]:
+    if not req.display_name.strip():
+        raise HTTPException(status_code=400, detail="El nombre no puede estar vacío")
+    if not db.rename_speaker(session_id, req.speaker_id, req.display_name):
+        raise HTTPException(status_code=404, detail="Speaker no encontrado")
+    return db.get_session_detail(session_id)  # type: ignore[return-value]
+
+
+@app.post("/sessions/{session_id}/speakers/merge")
+def merge_speakers(session_id: str, req: MergeSpeakersRequest) -> Dict[str, Any]:
+    db.merge_speakers(session_id, req.source_speaker_id, req.target_speaker_id)
+    return db.get_session_detail(session_id)  # type: ignore[return-value]
+
+
+@app.patch("/sessions/{session_id}/segments/{segment_id}/speaker")
+def reassign_segment_speaker(session_id: str, segment_id: int, req: ReassignSegmentRequest) -> Dict[str, Any]:
+    if not db.reassign_segment_speaker(session_id, segment_id, req.speaker_id):
+        raise HTTPException(status_code=404, detail="Segmento no encontrado")
+    return db.get_session_detail(session_id)  # type: ignore[return-value]
+
+
+@app.patch("/sessions/{session_id}/segments/{segment_id}/text")
+def update_segment_text(session_id: str, segment_id: int, req: UpdateSegmentTextRequest) -> Dict[str, Any]:
+    if not db.update_segment_text(session_id, segment_id, req.text):
+        raise HTTPException(status_code=404, detail="Segmento no encontrado")
+    return db.get_session_detail(session_id)  # type: ignore[return-value]
+
+
+@app.post("/sessions/{session_id}/offset")
+def apply_offset(session_id: str, req: OffsetRequest) -> Dict[str, Any]:
+    detail = db.apply_dual_offset(session_id, req.offset_ms)
+    if not detail:
+        raise HTTPException(status_code=400, detail="Esta sesión no tiene datos duales para ajustar offset")
+    return detail
+
+
+@app.post("/sessions/{session_id}/export")
+def export_session(session_id: str, req: ExportRequest) -> Dict[str, Any]:
+    detail = db.get_session_detail(session_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    settings = load_settings()
+    target_dir = req.output_dir or settings.output_dir
+    out_path = export_to_directory(
+        detail,
+        target_dir,
+        fmt=req.fmt,
+        include_timestamps=req.include_timestamps,
+    )
+    return {"ok": True, "path": str(out_path)}
+
+
+@app.get("/sessions/{session_id}/preview")
+def preview_export(session_id: str, fmt: str = "txt", include_timestamps: bool = False) -> PlainTextResponse:
+    detail = db.get_session_detail(session_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    return PlainTextResponse(render_transcript(detail, fmt=fmt, include_timestamps=include_timestamps))
+
+
+@app.get("/sessions/{session_id}/audio")
+def stream_session_audio(session_id: str, track: str = "primary") -> FileResponse:
+    summary = db.get_session_summary(session_id)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    path_str = summary["audio_path"]
+    if track == "mic" and summary.get("mic_audio_path"):
+        path_str = summary["mic_audio_path"]
+    elif track == "system" and summary.get("system_audio_path"):
+        path_str = summary["system_audio_path"]
+
+    audio_file = Path(path_str)
+    if not audio_file.exists():
+        raise HTTPException(status_code=404, detail="Archivo de audio no disponible en disco")
+    return FileResponse(str(audio_file))
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str) -> Dict[str, Any]:
+    if not db.delete_session(session_id):
+        raise HTTPException(status_code=404, detail="Sesión no encontrada")
+    return {"ok": True}
+
+
+@app.post("/shutdown")
+def shutdown() -> Dict[str, Any]:
+    if sys.platform == "win32":
+        def _graceful_win_exit() -> None:
+            folder_watcher.stop()
+            worker.stop()
+            gpu_monitor.shutdown()
+            os._exit(0)
+
+        threading.Timer(0.15, _graceful_win_exit).start()
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
+    return {"ok": True}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    ws_clients.add(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "gpu_stats", "data": gpu_monitor.snapshot()}))
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        ws_clients.discard(ws)
+    except Exception:
+        ws_clients.discard(ws)

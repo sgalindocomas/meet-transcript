@@ -1,0 +1,456 @@
+<script lang="ts">
+  import { listen } from '@tauri-apps/api/event';
+  import {
+    Activity,
+    AlertTriangle,
+    FileAudio,
+    Loader2,
+    Mic,
+    Settings,
+    X,
+  } from '@lucide/svelte';
+  import { backendApi, getBaseUrl, initBackend, tauriSetup } from './lib/api';
+  import { formatDateShort, formatDuration } from './lib/format';
+  import type {
+    AppSettings,
+    AudioLevelEvent,
+    GpuStats,
+    JobProgressEvent,
+    SessionDetail,
+    SessionSummary,
+    SetupStatus,
+  } from './lib/types';
+  import GpuMonitor from './lib/components/GpuMonitor.svelte';
+  import OnboardingWizard from './lib/components/OnboardingWizard.svelte';
+  import QueueView from './lib/components/QueueView.svelte';
+  import RecorderView from './lib/components/RecorderView.svelte';
+  import SettingsDialog from './lib/components/SettingsDialog.svelte';
+  import TranscriptView from './lib/components/TranscriptView.svelte';
+
+  type Tab = 'record' | 'queue' | 'transcript';
+
+  let activeTab = $state<Tab>('record');
+  let backendReady = $state(false);
+  let backendError = $state<string | null>(null);
+  let settings = $state<AppSettings | null>(null);
+  let sessions = $state<SessionSummary[]>([]);
+  let selectedSession = $state<SessionDetail | null>(null);
+  let gpu = $state<GpuStats | null>(null);
+  let hfTokenConfigured = $state(true);
+  let gpuWarningDismissed = $state(false);
+  let settingsOpen = $state(false);
+  let setupStatus = $state<SetupStatus | null>(null);
+  let onboardingOpen = $state(false);
+  let progressMap = $state<Record<string, JobProgressEvent>>({});
+  let logs = $state<string[]>([]);
+  let toast = $state<{ msg: string; isError: boolean } | null>(null);
+
+  let levels = $state<AudioLevelEvent>({
+    mic_level: 0,
+    sys_level: 0,
+    state: 'idle',
+    elapsed_sec: 0,
+    bytes_written: 0,
+  });
+
+  function notify(msg: string, isError = false) {
+    toast = { msg, isError };
+    setTimeout(() => {
+      if (toast?.msg === msg) toast = null;
+    }, 4500);
+  }
+
+  async function refreshAll() {
+    const [sList, cfg, h] = await Promise.all([
+      backendApi.listSessions(),
+      backendApi.getSettings(),
+      backendApi.health(),
+    ]);
+    sessions = sList;
+    settings = cfg;
+    gpu = h.gpu;
+    hfTokenConfigured = h.hf_token_configured;
+  }
+
+  async function openSession(id: string) {
+    try {
+      const detail = await backendApi.getSession(id);
+      selectedSession = detail;
+      activeTab = 'transcript';
+    } catch (err) {
+      notify(`No se pudo cargar la sesión: ${err}`, true);
+    }
+  }
+
+  let activeWs: WebSocket | null = null;
+  let wsDisposed = false;
+
+  async function startBackendAndWs() {
+    if (backendReady) return;
+    backendError = null;
+    await initBackend();
+    await refreshAll();
+    backendReady = true;
+
+    const wsUrl = getBaseUrl().replace('http://', 'ws://') + '/ws';
+    const connectWs = () => {
+      if (wsDisposed) return;
+      activeWs = new WebSocket(wsUrl);
+      activeWs.onmessage = async (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (payload.type === 'gpu_stats') {
+            gpu = payload.data;
+          } else if (payload.type === 'session_created') {
+            sessions = await backendApi.listSessions();
+          } else if (payload.type === 'job_progress') {
+            const jp = payload as JobProgressEvent;
+            progressMap = { ...progressMap, [jp.session_id]: jp };
+            if (jp.log) {
+              logs = [...logs.slice(-80), `[${new Date().toLocaleTimeString()}] ${jp.log}`];
+            }
+            if (jp.status === 'done' || jp.status === 'error' || jp.status === 'cancelled') {
+              sessions = await backendApi.listSessions();
+              if (jp.status === 'done' && selectedSession?.id === jp.session_id) {
+                selectedSession = await backendApi.getSession(jp.session_id);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      activeWs.onclose = () => {
+        if (!wsDisposed) setTimeout(connectWs, 2000);
+      };
+    };
+    connectWs();
+  }
+
+  $effect(() => {
+    let unlistenAudio: (() => void) | null = null;
+    wsDisposed = false;
+
+    async function boot() {
+      try {
+        const status = await tauriSetup.getStatus();
+        setupStatus = status;
+        if (!status.python_ready || !status.onboarding_completed) {
+          onboardingOpen = true;
+        }
+        if (status.python_ready) {
+          await startBackendAndWs();
+        }
+      } catch (err) {
+        backendError = String(err);
+      }
+    }
+
+    listen<AudioLevelEvent>('audio://levels', (event) => {
+      levels = event.payload;
+    }).then((fn) => {
+      unlistenAudio = fn;
+    });
+
+    boot();
+
+    return () => {
+      wsDisposed = true;
+      activeWs?.close();
+      unlistenAudio?.();
+    };
+  });
+
+  const activeJobCount = $derived(
+    sessions.filter((s) => s.status === 'queued' || s.status === 'processing').length,
+  );
+</script>
+
+<div class="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
+  <!-- Left Sidebar -->
+  <aside class="flex w-72 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/60 p-3.5">
+    <div class="mb-4 flex items-center justify-between px-1">
+      <div class="flex items-center gap-2.5">
+        <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-500/20 text-sky-400">
+          <Mic class="h-4 w-4" />
+        </div>
+        <div>
+          <h1 class="text-sm font-bold tracking-tight text-slate-100">Meet Transcript</h1>
+          <p class="text-[10px] text-slate-400">WhisperX Studio</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onclick={() => (settingsOpen = true)}
+        title="Ajustes"
+        aria-label="Abrir ajustes"
+        class="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+      >
+        <Settings class="h-4 w-4" />
+      </button>
+    </div>
+
+    <!-- Primary Nav -->
+    <nav class="mb-4 space-y-1">
+      <button
+        type="button"
+        onclick={() => (activeTab = 'record')}
+        class="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition {activeTab === 'record'
+          ? 'bg-sky-500/15 text-sky-300'
+          : 'text-slate-300 hover:bg-slate-800/80'}"
+      >
+        <span class="flex items-center gap-2">
+          <Mic class="h-4 w-4" />
+          Grabar / Importar
+        </span>
+        {#if levels.state === 'recording' || levels.state === 'paused'}
+          <span class="h-2 w-2 animate-pulse rounded-full bg-rose-500"></span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        onclick={() => (activeTab = 'queue')}
+        class="flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition {activeTab === 'queue'
+          ? 'bg-sky-500/15 text-sky-300'
+          : 'text-slate-300 hover:bg-slate-800/80'}"
+      >
+        <span class="flex items-center gap-2">
+          <Activity class="h-4 w-4" />
+          Cola y GPU
+        </span>
+        {#if activeJobCount > 0}
+          <span class="rounded-full bg-sky-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+            {activeJobCount}
+          </span>
+        {/if}
+      </button>
+    </nav>
+
+    <!-- Sessions History -->
+    <div class="mb-2 px-1 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+      Reuniones ({sessions.length})
+    </div>
+    <div class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+      {#if sessions.length === 0}
+        <p class="px-2 py-4 text-xs text-slate-500">Todavía no hay transcripciones.</p>
+      {:else}
+        {#each sessions as s}
+          <button
+            type="button"
+            onclick={() => openSession(s.id)}
+            class="flex w-full flex-col rounded-xl border px-3 py-2 text-left transition {selectedSession?.id === s.id && activeTab === 'transcript'
+              ? 'border-sky-500/50 bg-sky-500/10'
+              : 'border-transparent hover:bg-slate-800/70'}"
+          >
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="truncate text-xs font-medium text-slate-200">{s.title}</span>
+              {#if s.status === 'processing' || s.status === 'queued'}
+                <Loader2 class="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+              {:else if s.status === 'error'}
+                <AlertTriangle class="h-3 w-3 shrink-0 text-rose-400" />
+              {:else}
+                <FileAudio class="h-3 w-3 shrink-0 text-slate-500" />
+              {/if}
+            </div>
+            <div class="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
+              <span>{formatDateShort(s.created_at)}</span>
+              <span>{s.duration_sec > 0 ? formatDuration(s.duration_sec) : s.status}</span>
+            </div>
+          </button>
+        {/each}
+      {/if}
+    </div>
+
+    <!-- GPU Telemetry Card -->
+    <div class="mt-3">
+      <GpuMonitor {gpu} />
+    </div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    {#if backendReady && gpu?.gpu_warning && !gpuWarningDismissed}
+      <div class="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
+        <span class="flex items-center gap-2">
+          <AlertTriangle class="h-4 w-4 shrink-0 text-amber-400" />
+          <span>{gpu.gpu_warning}</span>
+        </span>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onclick={async () => {
+              try {
+                const res = await backendApi.applyRecommendedHardware();
+                settings = res.settings;
+                gpu = res.hardware;
+                notify(`Perfil recomendado aplicado: ${res.settings.model} (${res.settings.compute_type})`);
+              } catch (err) {
+                notify(`Error aplicando perfil: ${err}`, true);
+              }
+            }}
+            class="rounded bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
+          >
+            Usar perfil recomendado
+          </button>
+          <button
+            type="button"
+            onclick={() => (gpuWarningDismissed = true)}
+            aria-label="Ocultar aviso de GPU"
+            class="rounded p-1 text-amber-300 hover:bg-amber-500/20"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    {#if backendReady && !hfTokenConfigured}
+      <div class="flex items-center justify-between border-b border-sky-500/30 bg-sky-500/10 px-5 py-2 text-xs text-sky-200">
+        <span>
+          Falta configurar tu token de Hugging Face para la diarización PyAnnote.
+        </span>
+        <button
+          type="button"
+          onclick={() => (settingsOpen = true)}
+          class="rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500"
+        >
+          Configurar token
+        </button>
+      </div>
+    {/if}
+
+    <div class="min-h-0 flex-1 overflow-y-auto p-6">
+      {#if backendError}
+        <div class="mx-auto max-w-xl rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-200">
+          <h2 class="mb-2 font-semibold text-rose-100">No se pudo conectar con el backend Python</h2>
+          <p class="text-xs leading-relaxed text-rose-300">{backendError}</p>
+        </div>
+      {:else if !backendReady || !settings}
+        <div class="flex h-full items-center justify-center gap-3 text-sm text-slate-400">
+          <Loader2 class="h-5 w-5 animate-spin text-sky-400" />
+          <span>Iniciando backend Python y detectando hardware...</span>
+        </div>
+      {:else if activeTab === 'record'}
+        <RecorderView
+          {settings}
+          {levels}
+          onJobCreated={(id) => {
+            refreshAll();
+            activeTab = 'queue';
+            progressMap = {
+              ...progressMap,
+              [id]: {
+                type: 'job_progress',
+                session_id: id,
+                status: 'queued',
+                phase: 'queued',
+                progress: 0,
+                message: 'En cola para transcribir',
+              },
+            };
+          }}
+          onSettingsUpdated={(s) => (settings = s)}
+          onNotify={notify}
+        />
+      {:else if activeTab === 'queue'}
+        <QueueView
+          {sessions}
+          {progressMap}
+          {logs}
+          onOpenSession={openSession}
+          onRefresh={refreshAll}
+        />
+      {:else if activeTab === 'transcript' && selectedSession}
+        <TranscriptView
+          session={selectedSession}
+          {settings}
+          onSessionUpdated={(detail) => {
+            selectedSession = detail;
+            refreshAll();
+          }}
+          onSessionDeleted={() => {
+            selectedSession = null;
+            activeTab = 'record';
+            refreshAll();
+          }}
+          onNotify={notify}
+        />
+      {/if}
+    </div>
+  </main>
+
+  {#if settings}
+    <SettingsDialog
+      {settings}
+      openModal={settingsOpen}
+      onClose={() => (settingsOpen = false)}
+      onSaved={(s) => {
+        settings = s;
+        refreshAll();
+      }}
+      onOpenOnboarding={async () => {
+        try {
+          setupStatus = await tauriSetup.getStatus();
+          onboardingOpen = true;
+        } catch (err) {
+          notify(`Error abriendo asistente: ${err}`, true);
+        }
+      }}
+      onNotify={notify}
+    />
+  {/if}
+
+  {#if setupStatus}
+    <OnboardingWizard
+      status={setupStatus}
+      open={onboardingOpen}
+      onPythonReady={async () => {
+        setupStatus = await tauriSetup.getStatus();
+        await startBackendAndWs();
+      }}
+      onComplete={async (prefs) => {
+        await tauriSetup.saveOnboardingPrefs({
+          hfToken: prefs.hfToken || null,
+          localSpeakerName: prefs.localSpeakerName || null,
+          onboardingCompleted: prefs.dontShowAgain,
+        });
+        if (backendReady && settings) {
+          const updated = await backendApi.saveSettings({
+            ...settings,
+            hf_token: prefs.hfToken || settings.hf_token,
+            local_speaker_name: prefs.localSpeakerName || settings.local_speaker_name,
+            onboarding_completed: prefs.dontShowAgain,
+          });
+          settings = updated;
+          await refreshAll();
+        }
+        onboardingOpen = false;
+      }}
+      onClose={() => {
+        if (setupStatus?.python_ready) onboardingOpen = false;
+      }}
+      onNotify={notify}
+    />
+  {/if}
+
+  {#if toast}
+    <div
+      role="region"
+      aria-label="Notificaciones"
+      class="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-xl border px-4 py-3 text-xs font-medium shadow-xl {toast.isError
+        ? 'border-rose-500/40 bg-rose-950 text-rose-200'
+        : 'border-sky-500/40 bg-slate-900 text-slate-100'}"
+    >
+      <span>{toast.msg}</span>
+      <button
+        type="button"
+        onclick={() => (toast = null)}
+        aria-label="Cerrar notificación"
+        class="rounded p-0.5 text-slate-400 hover:text-white"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+  {/if}
+</div>

@@ -1,0 +1,169 @@
+export type RecordingMode = 'mixed_single' | 'mic_only' | 'dual_track';
+
+export interface BackendInfo {
+  url: string;
+  port: number;
+  managed: boolean;
+}
+
+export interface HardwareRecommendation {
+  device: 'cuda' | 'cpu';
+  model: string;
+  compute_type: string;
+  batch_size: number;
+  cpu_threads: number;
+  reason: string;
+}
+
+export interface GpuStats {
+  available: boolean;
+  nvml_available?: boolean;
+  cuda_available?: boolean;
+  backend?: 'cuda' | 'cpu';
+  name: string;
+  driver_version: string;
+  compute_capability?: string | null;
+  memory_used_mb: number;
+  memory_total_mb: number;
+  memory_pct: number;
+  gpu_util_pct: number;
+  memory_util_pct: number;
+  temperature_c: number;
+  power_w: number;
+  power_limit_w: number;
+  os?: string;
+  arch?: string;
+  cpu_name?: string;
+  cpu_cores?: number;
+  cpu_threads?: number;
+  ram_used_mb?: number;
+  ram_total_mb?: number;
+  ram_pct?: number;
+  ffmpeg_available?: boolean;
+  gpu_warning?: string | null;
+  recommended?: HardwareRecommendation;
+}
+
+export interface AudioSourceInfo {
+  name: string;
+  description: string;
+  is_monitor: boolean;
+  is_default: boolean;
+  state: string;
+}
+
+export interface AudioDevicesResponse {
+  mics: AudioSourceInfo[];
+  monitors: AudioSourceInfo[];
+  default_mic: string | null;
+  default_monitor: string | null;
+}
+
+export interface AudioLevelEvent {
+  mic_level: number;
+  sys_level: number;
+  state: 'idle' | 'preview' | 'recording' | 'paused';
+  elapsed_sec: number;
+  bytes_written: number;
+}
+
+export interface RecordingResult {
+  title: string;
+  mode: RecordingMode;
+  audio_path: string;
+  mic_audio_path: string | null;
+  system_audio_path: string | null;
+  duration_sec: number;
+}
+
+export interface Speaker {
+  speaker_id: string;
+  display_name: string;
+  color_idx: number;
+}
+
+export interface Segment {
+  id: number;
+  idx: number;
+  start_sec: number;
+  end_sec: number;
+  speaker_id: string;
+  text: string;
+  source_track: 'mic' | 'system' | 'single';
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  duration_sec: number;
+  mode: string;
+  audio_path: string;
+  language: string;
+  model: string;
+  status: 'queued' | 'processing' | 'done' | 'error' | 'cancelled';
+  phase: string;
+  progress: number;
+  offset_ms: number;
+  error_message: string | null;
+  segment_count?: number;
+  speaker_count?: number;
+}
+
+export interface SessionDetail extends SessionSummary {
+  mic_audio_path: string | null;
+  system_audio_path: string | null;
+  segments: Segment[];
+  speakers: Speaker[];
+}
+
+export interface AppSettings {
+  conda_python: string;
+  input_dir: string;
+  processed_dir: string;
+  output_dir: string;
+  recordings_dir: string;
+  model: string;
+  language: string;
+  batch_size: number;
+  compute_type: string;
+  hf_token: string;
+  local_speaker_name: string;
+  watch_folder: boolean;
+  auto_export_txt: boolean;
+  txt_include_timestamps: boolean;
+  min_speakers: number | null;
+  max_speakers: number | null;
+  hf_token_detected?: boolean;
+  onboarding_completed?: boolean;
+}
+
+export interface SetupStatus {
+  python_ready: boolean;
+  python_path: string | null;
+  nvidia_gpu: string | null;
+  vram_mb: number | null;
+  uv_available: boolean;
+  onboarding_completed: boolean;
+  hf_token_present: boolean;
+  local_speaker_name: string;
+  os: string;
+}
+
+export interface SetupProgressEvent {
+  stage: string;
+  progress: number;
+  title: string;
+  explanation: string;
+  log?: string | null;
+}
+
+export interface JobProgressEvent {
+  type: 'job_progress';
+  session_id: string;
+  status: SessionSummary['status'];
+  phase: string;
+  progress: number;
+  message: string;
+  log?: string;
+}
