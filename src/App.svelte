@@ -9,7 +9,7 @@
     Settings,
     X,
   } from '@lucide/svelte';
-  import { backendApi, getBaseUrl, initBackend, tauriSetup } from './lib/api';
+  import { backendApi, getBackendLogs, getBaseUrl, initBackend, tauriSetup } from './lib/api';
   import { formatDateShort, formatDuration } from './lib/format';
   import type {
     AppSettings,
@@ -32,6 +32,9 @@
   let activeTab = $state<Tab>('record');
   let backendReady = $state(false);
   let backendError = $state<string | null>(null);
+  let startupStatus = $state('Iniciando backend Python y detectando hardware...');
+  let startupLogs = $state<string[]>([]);
+  let showStartupLogs = $state(false);
   let settings = $state<AppSettings | null>(null);
   let sessions = $state<SessionSummary[]>([]);
   let selectedSession = $state<SessionDetail | null>(null);
@@ -88,7 +91,9 @@
   async function startBackendAndWs() {
     if (backendReady) return;
     backendError = null;
+    startupStatus = 'Iniciando servidor local Python...';
     await initBackend();
+    startupStatus = 'Cargando configuración y detectando hardware...';
     await refreshAll();
     backendReady = true;
 
@@ -127,24 +132,34 @@
     connectWs();
   }
 
-  $effect(() => {
-    let unlistenAudio: (() => void) | null = null;
-    wsDisposed = false;
-
-    async function boot() {
+  async function runBootSequence() {
+    backendError = null;
+    backendReady = false;
+    try {
+      startupStatus = 'Comprobando entorno Python y GPU...';
+      const status = await tauriSetup.getStatus();
+      setupStatus = status;
+      if (!status.python_ready || !status.onboarding_completed) {
+        onboardingOpen = true;
+      }
+      if (status.python_ready) {
+        await startBackendAndWs();
+      }
+    } catch (err) {
+      backendError = String(err);
       try {
-        const status = await tauriSetup.getStatus();
-        setupStatus = status;
-        if (!status.python_ready || !status.onboarding_completed) {
-          onboardingOpen = true;
-        }
-        if (status.python_ready) {
-          await startBackendAndWs();
-        }
-      } catch (err) {
-        backendError = String(err);
+        startupLogs = await getBackendLogs();
+      } catch {
+        // ignore log fetch failure
       }
     }
+  }
+
+  $effect(() => {
+    let unlistenAudio: (() => void) | null = null;
+    let unlistenBackendStatus: (() => void) | null = null;
+    let unlistenBackendLog: (() => void) | null = null;
+    wsDisposed = false;
 
     listen<AudioLevelEvent>('audio://levels', (event) => {
       levels = event.payload;
@@ -152,12 +167,26 @@
       unlistenAudio = fn;
     });
 
-    boot();
+    listen<string>('backend://status', (event) => {
+      startupStatus = event.payload;
+    }).then((fn) => {
+      unlistenBackendStatus = fn;
+    });
+
+    listen<string>('backend://log', (event) => {
+      startupLogs = [...startupLogs.slice(-150), event.payload];
+    }).then((fn) => {
+      unlistenBackendLog = fn;
+    });
+
+    runBootSequence();
 
     return () => {
       wsDisposed = true;
       activeWs?.close();
       unlistenAudio?.();
+      unlistenBackendStatus?.();
+      unlistenBackendLog?.();
     };
   });
 
@@ -322,14 +351,66 @@
 
     <div class="min-h-0 flex-1 overflow-y-auto p-6">
       {#if backendError}
-        <div class="mx-auto max-w-xl rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-200">
-          <h2 class="mb-2 font-semibold text-rose-100">No se pudo conectar con el backend Python</h2>
-          <p class="text-xs leading-relaxed text-rose-300">{backendError}</p>
+        <div class="mx-auto max-w-2xl space-y-4 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-200">
+          <div>
+            <h2 class="mb-2 font-semibold text-rose-100">No se pudo conectar con el backend Python</h2>
+            <pre class="max-h-64 overflow-y-auto rounded-xl border border-rose-500/30 bg-slate-950/80 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-rose-200">{backendError}</pre>
+          </div>
+
+          {#if startupLogs.length > 0}
+            <details class="rounded-xl border border-rose-500/30 bg-slate-950/70 p-3 text-xs">
+              <summary class="cursor-pointer font-medium text-rose-200">
+                Ver registro completo del arranque ({startupLogs.length} líneas)
+              </summary>
+              <div class="mt-2 max-h-48 overflow-y-auto font-mono text-[11px] leading-relaxed text-slate-300">
+                {#each startupLogs as line}
+                  <div class="break-all">{line}</div>
+                {/each}
+              </div>
+            </details>
+          {/if}
+
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onclick={runBootSequence}
+              class="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+            >
+              Reintentar inicio
+            </button>
+            <button
+              type="button"
+              onclick={() => (onboardingOpen = true)}
+              class="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              Abrir asistente de instalación
+            </button>
+          </div>
         </div>
       {:else if !backendReady || !settings}
-        <div class="flex h-full items-center justify-center gap-3 text-sm text-slate-400">
-          <Loader2 class="h-5 w-5 animate-spin text-sky-400" />
-          <span>Iniciando backend Python y detectando hardware...</span>
+        <div class="mx-auto flex h-full max-w-2xl flex-col items-center justify-center gap-4 text-sm text-slate-400">
+          <div class="flex items-center gap-3">
+            <Loader2 class="h-5 w-5 animate-spin text-sky-400" />
+            <span>{startupStatus}</span>
+          </div>
+          {#if startupLogs.length > 0}
+            <div class="w-full">
+              <button
+                type="button"
+                onclick={() => (showStartupLogs = !showStartupLogs)}
+                class="mx-auto block text-xs text-sky-400 hover:text-sky-300"
+              >
+                {showStartupLogs ? 'Ocultar logs de arranque' : `Ver logs de arranque (${startupLogs.length})`}
+              </button>
+              {#if showStartupLogs}
+                <div class="mt-2 max-h-48 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80 p-3 font-mono text-[11px] text-slate-300">
+                  {#each startupLogs as line}
+                    <div class="break-all">{line}</div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
       {:else if activeTab === 'record'}
         <RecorderView

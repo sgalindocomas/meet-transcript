@@ -299,7 +299,7 @@
               {/if}
 
               {#if installError}
-                <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-[11px] text-rose-200">
+                <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-[11px] whitespace-pre-wrap text-rose-200">
                   <strong>Error:</strong> {installError}
                 </div>
               {/if}

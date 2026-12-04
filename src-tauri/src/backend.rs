@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+const MAX_LOG_LINES: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -14,6 +19,7 @@ pub struct BackendInfo {
 
 pub struct BackendState {
     child: Mutex<Option<Child>>,
+    logs: Arc<Mutex<VecDeque<String>>>,
     pub port: u16,
 }
 
@@ -21,12 +27,35 @@ impl BackendState {
     pub fn new(port: u16) -> Self {
         Self {
             child: Mutex::new(None),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             port,
         }
     }
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_logs(&self) {
+        if let Ok(mut g) = self.logs.lock() {
+            g.clear();
+        }
+    }
+
+    fn append_log_to(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+        if let Ok(mut g) = logs.lock() {
+            if g.len() >= MAX_LOG_LINES {
+                g.pop_front();
+            }
+            g.push_back(line);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -37,7 +66,6 @@ impl BackendState {
             .unwrap_or(false);
 
         if should_request_graceful {
-            use std::io::Write;
             use std::net::{SocketAddr, TcpStream};
             let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
             if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
@@ -64,6 +92,40 @@ impl BackendState {
             }
         }
     }
+}
+
+pub fn backend_log_file_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| home_dir().join(".local").join("share"))
+        .join("meet-transcript")
+        .join("backend.log")
+}
+
+fn spawn_log_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    prefix: &'static str,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    app: AppHandle,
+    log_file: Arc<Mutex<Option<fs::File>>>,
+) {
+    std::thread::spawn(move || {
+        let buf = BufReader::new(reader);
+        for line in buf.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let formatted = format!("[{}] {}", prefix, trimmed);
+            BackendState::append_log_to(&logs, formatted.clone());
+            if let Ok(mut f_guard) = log_file.lock() {
+                if let Some(ref mut f) = *f_guard {
+                    let _ = writeln!(f, "{}", formatted);
+                    let _ = f.flush();
+                }
+            }
+            let _ = app.emit("backend://log", formatted);
+        }
+    });
 }
 
 pub fn home_dir() -> PathBuf {
@@ -243,13 +305,28 @@ pub fn resolve_backend_dir(app: &AppHandle) -> PathBuf {
         .join("python-backend")
 }
 
+fn emit_backend_status(app: &AppHandle, msg: &str) {
+    let _ = app.emit("backend://status", msg.to_string());
+}
+
+fn format_log_tail(logs: &[String], max_lines: usize) -> String {
+    if logs.is_empty() {
+        return "(sin salida en stdout/stderr)".to_string();
+    }
+    let start = logs.len().saturating_sub(max_lines);
+    logs[start..].join("\n")
+}
+
 pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Result<BackendInfo, String> {
     let url = state.base_url();
     let health_url = format!("{}/health", url);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
+        .no_proxy()
+        .timeout(Duration::from_millis(1200))
         .build()
         .map_err(|e| e.to_string())?;
+
+    emit_backend_status(app, "Comprobando si el servidor Python ya está activo...");
 
     // If already running (externally or previously started), reuse it
     if let Ok(resp) = client.get(&health_url).send().await {
@@ -272,11 +349,42 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
         ));
     }
 
+    let log_path = backend_log_file_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let log_file = Arc::new(Mutex::new(
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .ok(),
+    ));
+
     {
         let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+        // Clean up any dead child from a previous failed attempt
+        if let Some(ref mut existing) = *guard {
+            if let Ok(Some(_)) = existing.try_wait() {
+                *guard = None;
+            }
+        }
+
         if guard.is_none() {
+            state.clear_logs();
+            let start_msg = format!(
+                "Lanzando backend: {} -m uvicorn app:app (dir: {})",
+                python,
+                backend_dir.display()
+            );
+            emit_backend_status(app, "Iniciando servidor local Python (uvicorn)...");
+            BackendState::append_log_to(&state.logs, start_msg.clone());
+            let _ = app.emit("backend://log", start_msg);
+
             let mut cmd = Command::new(&python);
             cmd.args([
+                "-u",
                 "-m",
                 "uvicorn",
                 "app:app",
@@ -286,7 +394,9 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
                 &state.port.to_string(),
             ])
             .current_dir(&backend_dir)
-            .stdout(Stdio::null())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
             #[cfg(target_os = "windows")]
@@ -296,15 +406,50 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("Error iniciando Python ({}): {}", python, e))?;
+            let mut child = cmd.spawn().map_err(|e| {
+                format!(
+                    "Error iniciando Python ({}) en {}: {}",
+                    python,
+                    backend_dir.display(),
+                    e
+                )
+            })?;
+
+            if let Some(stdout) = child.stdout.take() {
+                spawn_log_reader(
+                    stdout,
+                    "stdout",
+                    Arc::clone(&state.logs),
+                    app.clone(),
+                    Arc::clone(&log_file),
+                );
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_log_reader(
+                    stderr,
+                    "stderr",
+                    Arc::clone(&state.logs),
+                    app.clone(),
+                    Arc::clone(&log_file),
+                );
+            }
+
             *guard = Some(child);
         }
     }
 
-    for _ in 0..30 {
+    // Wait up to 45s (180 * 250ms) because first-run PyTorch/CUDA DLL loading on Windows can be slow
+    for attempt in 0..180 {
         tokio::time::sleep(Duration::from_millis(250)).await;
+
+        if attempt > 0 && attempt % 8 == 0 {
+            let secs = (attempt * 250) / 1000;
+            emit_backend_status(
+                app,
+                &format!("Esperando al backend Python y detección de hardware ({secs}s)..."),
+            );
+        }
+
         if let Ok(resp) = client.get(&health_url).send().await {
             if resp.status().is_success() {
                 return Ok(BackendInfo {
@@ -313,10 +458,54 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
                     managed: true,
                 });
             }
+            let status_code = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "El backend respondió con error HTTP {} en /health: {}",
+                status_code, body
+            ));
+        }
+
+        // Fail fast if the spawned Python process has already crashed/exited
+        let exit_status = {
+            let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+            if let Some(ref mut child) = *guard {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        *guard = None;
+                        Some(st)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(status) = exit_status {
+            // Give log reader threads a moment to flush remaining stderr lines
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let tail = format_log_tail(&state.recent_logs(), 25);
+            return Err(format!(
+                "El proceso Python terminó inesperadamente ({}).\nIntérprete: {}\nCarpeta: {}\nLog: {}\n\nÚltima salida:\n{}",
+                status,
+                python,
+                backend_dir.display(),
+                log_path.display(),
+                tail
+            ));
         }
     }
 
-    Err("El backend Python tardó demasiado en responder en /health".to_string())
+    let tail = format_log_tail(&state.recent_logs(), 25);
+    Err(format!(
+        "El backend Python tardó demasiado en responder en {} (45s).\nIntérprete: {}\nCarpeta: {}\nLog: {}\n\nÚltima salida:\n{}",
+        health_url,
+        python,
+        backend_dir.display(),
+        log_path.display(),
+        tail
+    ))
 }
 
 #[cfg(test)]

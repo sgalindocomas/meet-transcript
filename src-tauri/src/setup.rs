@@ -57,6 +57,32 @@ fn uv_binary_name() -> &'static str {
     }
 }
 
+fn run_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Tiempo de espera agotado ({}s)", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 fn find_uv_executable(app: &AppHandle) -> Option<PathBuf> {
     let bin_name = uv_binary_name();
 
@@ -76,7 +102,7 @@ fn find_uv_executable(app: &AppHandle) -> Option<PathBuf> {
     let mut cmd = Command::new(bin_name);
     cmd.arg("--version");
     apply_no_window(&mut cmd);
-    if let Ok(out) = cmd.output() {
+    if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(3)) {
         if out.status.success() {
             return Some(PathBuf::from(bin_name));
         }
@@ -101,7 +127,7 @@ fn detect_nvidia_gpu() -> (Option<String>, Option<u64>) {
             "--format=csv,noheader,nounits",
         ]);
         apply_no_window(&mut cmd);
-        if let Ok(out) = cmd.output() {
+        if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(4)) {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 if let Some(first_line) = text.lines().next() {
@@ -124,6 +150,18 @@ fn detect_nvidia_gpu() -> (Option<String>, Option<u64>) {
     (None, None)
 }
 
+fn verify_python_environment_fast(python_exe: &str) -> bool {
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; mods=('fastapi','uvicorn','whisperx','torch'); sys.exit(0 if all(importlib.util.find_spec(m) for m in mods) else 1)",
+    ]);
+    apply_no_window(&mut cmd);
+    run_output_with_timeout(&mut cmd, Duration::from_secs(5))
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 fn verify_python_environment(python_exe: &str) -> bool {
     let mut cmd = Command::new(python_exe);
     cmd.args([
@@ -131,7 +169,7 @@ fn verify_python_environment(python_exe: &str) -> bool {
         "import fastapi, uvicorn, whisperx, torch; print('OK')",
     ]);
     apply_no_window(&mut cmd);
-    if let Ok(out) = cmd.output() {
+    if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(60)) {
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             return stdout.contains("OK");
@@ -208,11 +246,12 @@ fn default_speaker_name(settings_map: &serde_json::Map<String, serde_json::Value
 }
 
 pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus, String> {
+    let _ = app.emit("backend://status", "Verificando entorno Python y GPU...".to_string());
     let app_clone = app.clone();
     let (python_ready, python_path, nvidia_gpu, vram_mb, uv_available) =
         tokio::task::spawn_blocking(move || {
             let candidate = resolve_python_executable();
-            let ready = verify_python_environment(&candidate);
+            let ready = verify_python_environment_fast(&candidate);
             let (gpu, vram) = detect_nvidia_gpu();
             let uv_ok = find_uv_executable(&app_clone).is_some();
             (ready, Some(candidate), gpu, vram, uv_ok)
@@ -224,6 +263,7 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
     let mut final_ready = python_ready;
     if !final_ready {
         if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_millis(500))
             .build()
         {

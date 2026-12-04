@@ -23,6 +23,10 @@ export async function initBackend(): Promise<BackendInfo> {
   return info;
 }
 
+export function getBackendLogs(): Promise<string[]> {
+  return invoke<string[]>('get_backend_logs');
+}
+
 export const tauriSetup = {
   getStatus: () => invoke<SetupStatus>('get_setup_status'),
   installPythonBackend: () => invoke<string>('install_python_backend'),
@@ -34,15 +38,27 @@ export const tauriSetup = {
 };
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${baseUrl}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(`${baseUrl}${path}`, {
+      headers: { 'Content-Type': 'application/json' },
+      signal: init?.signal ?? controller.signal,
+      ...init,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(`Tiempo de espera agotado llamando a ${baseUrl}${path}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  return res.json() as Promise<T>;
 }
 
 export const tauriAudio = {

@@ -39,6 +39,11 @@ async fn get_backend_info(
 }
 
 #[tauri::command]
+fn get_backend_logs(state: State<'_, Arc<BackendState>>) -> Vec<String> {
+    state.recent_logs()
+}
+
+#[tauri::command]
 async fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
     tokio::task::spawn_blocking(audio::list_audio_devices)
         .await
@@ -110,6 +115,7 @@ pub fn run() {
             install_python_backend,
             save_onboarding_prefs,
             get_backend_info,
+            get_backend_logs,
             list_audio_devices,
             start_audio_preview,
             stop_audio_preview,

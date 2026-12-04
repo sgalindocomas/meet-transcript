@@ -20,7 +20,7 @@ def _resolve_app_dirs() -> tuple[Path, Path]:
         from platformdirs import user_config_dir, user_data_dir
 
         return (
-            Path(user_config_dir("meet-transcript", appauthor=False)),
+            Path(user_config_dir("meet-transcript", appauthor=False, roaming=True)),
             Path(user_data_dir("meet-transcript", appauthor=False)),
         )
     except Exception:
