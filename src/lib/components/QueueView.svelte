@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertCircle, CheckCircle2, Loader2, Terminal, XCircle } from '@lucide/svelte';
+  import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, Terminal, XCircle } from '@lucide/svelte';
   import { backendApi } from '../api';
   import { formatDateShort, formatDuration } from '../format';
   import type { JobProgressEvent, SessionSummary } from '../types';
@@ -140,32 +140,38 @@
       <h3 class="mb-3 text-sm font-semibold text-slate-200">Historial reciente de trabajos</h3>
       <div class="divide-y divide-slate-800/80">
         {#each recentJobs as job}
-          <div class="flex items-center justify-between py-2.5 text-xs">
-            <div class="flex items-center gap-2.5">
-              {#if job.status === 'done'}
-                <CheckCircle2 class="h-4 w-4 text-emerald-400" />
+          <div class="flex items-center justify-between gap-3 py-2.5 text-xs">
+            <div class="flex min-w-0 items-start gap-2.5">
+              {#if job.status === 'done' && job.warning_message}
+                <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              {:else if job.status === 'done'}
+                <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
               {:else if job.status === 'error'}
-                <AlertCircle class="h-4 w-4 text-rose-400" />
+                <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
               {:else}
-                <XCircle class="h-4 w-4 text-slate-400" />
+                <XCircle class="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
               {/if}
-              <div>
-                <div class="font-medium text-slate-200">{job.title}</div>
+              <div class="min-w-0">
+                <div class="truncate font-medium text-slate-200">{job.title}</div>
                 <div class="text-[11px] text-slate-400">
                   {formatDateShort(job.created_at)} · {formatDuration(job.duration_sec)}
-                  {#if job.error_message}
-                    · <span class="text-rose-400">{job.error_message}</span>
-                  {/if}
                 </div>
+                {#if job.error_message}
+                  <div class="mt-1 line-clamp-2 text-[11px] text-rose-400">{job.error_message}</div>
+                {:else if job.warning_message}
+                  <div class="mt-1 line-clamp-2 text-[11px] text-amber-300">{job.warning_message}</div>
+                {/if}
               </div>
             </div>
-            {#if job.status === 'done'}
+            {#if job.status === 'done' || job.status === 'error'}
               <button
                 type="button"
                 onclick={() => onOpenSession(job.id)}
-                class="rounded-lg bg-slate-800 px-3 py-1.5 font-medium text-sky-300 hover:bg-slate-700"
+                class="shrink-0 rounded-lg bg-slate-800 px-3 py-1.5 font-medium {job.status === 'error'
+                  ? 'text-rose-300'
+                  : 'text-sky-300'} hover:bg-slate-700"
               >
-                Abrir
+                {job.status === 'error' ? 'Ver error' : 'Abrir'}
               </button>
             {/if}
           </div>

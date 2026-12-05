@@ -46,6 +46,11 @@ pub struct AudioLevelEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioErrorEvent {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingResult {
     pub title: String,
     pub mode: String,
@@ -53,6 +58,10 @@ pub struct RecordingResult {
     pub mic_audio_path: Option<String>,
     pub system_audio_path: Option<String>,
     pub duration_sec: f64,
+}
+
+fn emit_audio_error(app: &AppHandle, message: String) {
+    let _ = app.emit("audio://error", AudioErrorEvent { message });
 }
 
 /// Streaming channel-downmixer + linear resampler to 16 kHz mono i16.
@@ -168,8 +177,9 @@ struct StreamCapture {
 
 #[cfg(target_os = "linux")]
 impl StreamCapture {
-    fn spawn(source_name: &str, _is_monitor: bool) -> Result<Self, String> {
+    fn spawn(source_name: &str, _is_monitor: bool, app: AppHandle) -> Result<Self, String> {
         let mut child = Command::new("parec")
+            .env("LC_ALL", "C")
             .args([
                 "-d",
                 source_name,
@@ -180,14 +190,41 @@ impl StreamCapture {
                 "--latency-msec=40",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("No se pudo iniciar parec para {}: {}", source_name, e))?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "No se encontró 'parec' (pulseaudio-utils). Instálalo con 'sudo apt install pulseaudio-utils' (Debian/Ubuntu) o 'sudo dnf install pulseaudio-utils' (Fedora).".to_string()
+                } else {
+                    format!("No se pudo iniciar parec para '{}': {}", source_name, e)
+                }
+            })?;
+
+        // Catch immediate failures (e.g., invalid source or PipeWire permission rejected)
+        thread::sleep(Duration::from_millis(45));
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            let detail = err_buf.trim();
+            return Err(format!(
+                "No se pudo abrir la fuente de audio '{}' (parec salió con {}){}",
+                source_name,
+                exit_status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", detail)
+                }
+            ));
+        }
 
         let mut stdout = child
             .stdout
             .take()
             .ok_or_else(|| "parec sin stdout".to_string())?;
+        let mut stderr = child.stderr.take();
 
         let buffer = Arc::new(Mutex::new(VecDeque::with_capacity(SAMPLE_RATE as usize)));
         let level = Arc::new(Mutex::new(0.0_f32));
@@ -196,6 +233,7 @@ impl StreamCapture {
         let buf_clone = Arc::clone(&buffer);
         let lvl_clone = Arc::clone(&level);
         let stop_clone = Arc::clone(&stop);
+        let source_label = source_name.to_string();
 
         let reader_handle = thread::spawn(move || {
             let mut raw = [0u8; SAMPLES_PER_TICK * 2];
@@ -208,7 +246,28 @@ impl StreamCapture {
                         }
                         push_samples_and_update_level(&samples, &buf_clone, &lvl_clone);
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            let mut err_txt = String::new();
+                            if let Some(ref mut se) = stderr {
+                                let _ = se.read_to_string(&mut err_txt);
+                            }
+                            let extra = err_txt.trim();
+                            emit_audio_error(
+                                &app,
+                                format!(
+                                    "Se interrumpió la captura de audio en '{}' {}. Verifica que el dispositivo siga conectado.",
+                                    source_label,
+                                    if extra.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("({})", extra)
+                                    }
+                                ),
+                            );
+                        }
+                        break;
+                    }
                 }
             }
         });
@@ -250,7 +309,7 @@ struct StreamCapture {
 
 #[cfg(target_os = "windows")]
 impl StreamCapture {
-    fn spawn(source_name: &str, is_monitor: bool) -> Result<Self, String> {
+    fn spawn(source_name: &str, is_monitor: bool, app: AppHandle) -> Result<Self, String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use cpal::SampleFormat;
 
@@ -272,7 +331,9 @@ impl StreamCapture {
                     .map_err(|e| format!("Error listando salidas WASAPI: {}", e))
                     .and_then(|mut devs| {
                         devs.find(|d| d.name().ok().as_deref() == Some(target_name.as_str()))
-                            .ok_or_else(|| format!("No se encontró dispositivo de salida: {}", target_name))
+                            .ok_or_else(|| {
+                                format!("No se encontró dispositivo de salida: {}", target_name)
+                            })
                     })
             } else {
                 host.input_devices()
@@ -291,7 +352,6 @@ impl StreamCapture {
                 }
             };
 
-            // On Windows WASAPI, output devices expose loopback via default_output_config() or default_input_config()
             let supported_cfg = if is_monitor {
                 device
                     .default_output_config()
@@ -303,17 +363,35 @@ impl StreamCapture {
             let supported_cfg = match supported_cfg {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(Err(format!("Sin configuración de audio válida para {}: {}", target_name, e)));
+                    let _ = tx.send(Err(format!(
+                        "Sin configuración de audio válida para '{}' ({}). En Windows, revisa Privacidad -> Micrófono y que no esté bloqueado en modo exclusivo.",
+                        target_name, e
+                    )));
                     return;
                 }
             };
 
             let sample_format = supported_cfg.sample_format();
             let config: cpal::StreamConfig = supported_cfg.into();
-            let mut resampler = StreamingResampler::new(config.sample_rate.0, SAMPLE_RATE, config.channels);
+            let mut resampler =
+                StreamingResampler::new(config.sample_rate.0, SAMPLE_RATE, config.channels);
 
-            let err_fn = |err| {
-                eprintln!("Error en stream WASAPI: {}", err);
+            let err_reported = Arc::new(AtomicBool::new(false));
+            let err_stop = Arc::clone(&stop_clone);
+            let err_app = app.clone();
+            let err_dev_name = target_name.clone();
+            let err_flag = Arc::clone(&err_reported);
+
+            let err_fn = move |err: cpal::StreamError| {
+                if !err_stop.load(Ordering::Relaxed) && !err_flag.swap(true, Ordering::Relaxed) {
+                    emit_audio_error(
+                        &err_app,
+                        format!(
+                            "Se interrumpió el dispositivo de audio '{}' ({}). Verifica si se desconectó o cambió de perfil Bluetooth.",
+                            err_dev_name, err
+                        ),
+                    );
+                }
             };
 
             let stream_res = match sample_format {
@@ -336,7 +414,8 @@ impl StreamCapture {
                     device.build_input_stream(
                         &config,
                         move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                            let floats: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                            let floats: Vec<f32> =
+                                data.iter().map(|&s| s as f32 / 32768.0).collect();
                             let resampled = resampler.process_f32(&floats);
                             push_samples_and_update_level(&resampled, &b, &l);
                         },
@@ -368,7 +447,10 @@ impl StreamCapture {
             let stream = match stream_res {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(Err(format!("Error abriendo stream WASAPI ({}): {}", target_name, e)));
+                    let _ = tx.send(Err(format!(
+                        "Error abriendo stream WASAPI ('{}'): {}. Revisa permisos de micrófono en Windows.",
+                        target_name, e
+                    )));
                     return;
                 }
             };
@@ -428,7 +510,7 @@ struct StreamCapture {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 impl StreamCapture {
-    fn spawn(_source_name: &str, _is_monitor: bool) -> Result<Self, String> {
+    fn spawn(_source_name: &str, _is_monitor: bool, _app: AppHandle) -> Result<Self, String> {
         Err("Captura de audio nativa aún no implementada para este sistema operativo".to_string())
     }
 
@@ -446,7 +528,6 @@ impl StreamCapture {
 fn drain_buffer_samples(buffer: &Arc<Mutex<VecDeque<i16>>>, count: usize) -> Vec<i16> {
     let mut out = Vec::with_capacity(count);
     if let Ok(mut b) = buffer.lock() {
-        // Soft clock-drift protection: if buffer drifted too far ahead, trim oldest excess
         while b.len() > count + (SAMPLE_RATE as usize / 2) {
             b.pop_front();
         }
@@ -467,14 +548,20 @@ struct IncrementalWav {
 impl IncrementalWav {
     fn create(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "No se pudo crear la carpeta de grabaciones '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
         }
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(path)
-            .map_err(|e| format!("Error creando {}: {}", path.display(), e))?;
+            .map_err(|e| format!("Error creando '{}': {}", path.display(), e))?;
 
         let header = build_wav_header(SAMPLE_RATE, 1, 16, 0);
         file.write_all(&header).map_err(|e| e.to_string())?;
@@ -497,17 +584,32 @@ impl IncrementalWav {
     fn sync_header(&mut self) -> Result<(), String> {
         self.file.flush().map_err(|e| e.to_string())?;
         let riff_size = 36u32.saturating_add(self.data_bytes);
-        self.file.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
-        self.file.write_all(&riff_size.to_le_bytes()).map_err(|e| e.to_string())?;
-        self.file.seek(SeekFrom::Start(40)).map_err(|e| e.to_string())?;
-        self.file.write_all(&self.data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
-        self.file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        self.file
+            .seek(SeekFrom::Start(4))
+            .map_err(|e| e.to_string())?;
+        self.file
+            .write_all(&riff_size.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        self.file
+            .seek(SeekFrom::Start(40))
+            .map_err(|e| e.to_string())?;
+        self.file
+            .write_all(&self.data_bytes.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| e.to_string())?;
         self.file.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
 }
 
-fn build_wav_header(sample_rate: u32, channels: u16, bits_per_sample: u16, data_size: u32) -> [u8; 44] {
+fn build_wav_header(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    data_size: u32,
+) -> [u8; 44] {
     let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
     let block_align = channels * (bits_per_sample / 8);
     let riff_size = 36u32.saturating_add(data_size);
@@ -592,11 +694,21 @@ impl AudioManager {
         self.stop_preview();
 
         let mic_cap = match mic_source {
-            Some(ref s) if !s.is_empty() => Some(StreamCapture::spawn(s, false)?),
+            Some(ref s) if !s.is_empty() => Some(StreamCapture::spawn(s, false, app.clone())?),
             _ => None,
         };
         let sys_cap = match sys_source {
-            Some(ref s) if !s.is_empty() => Some(StreamCapture::spawn(s, true)?),
+            Some(ref s) if !s.is_empty() => {
+                match StreamCapture::spawn(s, true, app.clone()) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        if let Some(mc) = mic_cap {
+                            mc.stop_and_wait();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             _ => None,
         };
 
@@ -659,17 +771,31 @@ impl AudioManager {
         let mic_cap = if need_mic {
             let src = mic_source
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Selecciona un micrófono".to_string())?;
-            Some(StreamCapture::spawn(&src, false)?)
+                .ok_or_else(|| "Selecciona un micrófono disponible antes de grabar.".to_string())?;
+            Some(StreamCapture::spawn(&src, false, app.clone())?)
         } else {
             None
         };
 
         let sys_cap = if need_sys {
-            let src = sys_source
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Selecciona una fuente de audio del sistema".to_string())?;
-            Some(StreamCapture::spawn(&src, true)?)
+            let src = match sys_source.filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => {
+                    if let Some(mc) = mic_cap {
+                        mc.stop_and_wait();
+                    }
+                    return Err("Selecciona una fuente de audio del sistema antes de grabar.".to_string());
+                }
+            };
+            match StreamCapture::spawn(&src, true, app.clone()) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    if let Some(mc) = mic_cap {
+                        mc.stop_and_wait();
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
@@ -680,7 +806,19 @@ impl AudioManager {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let base_dir = PathBuf::from(&output_dir);
-        std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::create_dir_all(&base_dir) {
+            if let Some(mc) = mic_cap {
+                mc.stop_and_wait();
+            }
+            if let Some(sc) = sys_cap {
+                sc.stop_and_wait();
+            }
+            return Err(format!(
+                "No se pudo crear la carpeta de grabaciones '{}': {}",
+                base_dir.display(),
+                e
+            ));
+        }
 
         let (audio_path, mic_path, sys_path) = if mode == "dual_track" {
             (
@@ -692,7 +830,18 @@ impl AudioManager {
             (base_dir.join(format!("{}_{}.wav", slug, stamp)), None, None)
         };
 
-        let mut main_wav = IncrementalWav::create(&audio_path)?;
+        let mut main_wav = match IncrementalWav::create(&audio_path) {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some(mc) = mic_cap {
+                    mc.stop_and_wait();
+                }
+                if let Some(sc) = sys_cap {
+                    sc.stop_and_wait();
+                }
+                return Err(e);
+            }
+        };
         let mut mic_wav = match &mic_path {
             Some(p) => Some(IncrementalWav::create(p)?),
             None => None,
@@ -712,10 +861,30 @@ impl AudioManager {
         let samples_c = Arc::clone(&samples_written);
         let bytes_c = Arc::clone(&bytes_written);
         let mode_c = mode.clone();
+        let audio_path_display = audio_path.to_string_lossy().to_string();
 
         let writer_handle = thread::spawn(move || {
             let mut next_tick = Instant::now();
             let mut ticks_since_flush: u32 = 0;
+            let disk_err_reported = AtomicBool::new(false);
+
+            let report_write_res = |res: Result<u64, String>| -> u64 {
+                match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if !disk_err_reported.swap(true, Ordering::Relaxed) {
+                            emit_audio_error(
+                                &app,
+                                format!(
+                                    "Error escribiendo audio en disco ({}): {}. Comprueba el espacio libre.",
+                                    audio_path_display, err
+                                ),
+                            );
+                        }
+                        0
+                    }
+                }
+            };
 
             while !stop_c.load(Ordering::Relaxed) {
                 next_tick += Duration::from_millis(TICK_MS);
@@ -734,36 +903,47 @@ impl AudioManager {
                     let mut written_now: u64 = 0;
                     if mode_c == "dual_track" {
                         if let Some(ref mut mw) = mic_wav {
-                            written_now += mw.write_samples(&mic_samples).unwrap_or(0);
+                            written_now += report_write_res(mw.write_samples(&mic_samples));
                         }
                         if let Some(ref mut sw) = sys_wav {
-                            written_now += sw.write_samples(&sys_samples).unwrap_or(0);
+                            written_now += report_write_res(sw.write_samples(&sys_samples));
                         }
                         let mixed: Vec<i16> = mic_samples
                             .iter()
                             .zip(sys_samples.iter())
                             .map(|(&a, &b)| mix_sample(a, b))
                             .collect();
-                        written_now += main_wav.write_samples(&mixed).unwrap_or(0);
+                        written_now += report_write_res(main_wav.write_samples(&mixed));
                     } else if mode_c == "mixed_single" {
                         let mixed: Vec<i16> = mic_samples
                             .iter()
                             .zip(sys_samples.iter())
                             .map(|(&a, &b)| mix_sample(a, b))
                             .collect();
-                        written_now += main_wav.write_samples(&mixed).unwrap_or(0);
+                        written_now += report_write_res(main_wav.write_samples(&mixed));
                     } else {
-                        written_now += main_wav.write_samples(&mic_samples).unwrap_or(0);
+                        written_now += report_write_res(main_wav.write_samples(&mic_samples));
                     }
 
-                    let total_samples = samples_c.fetch_add(SAMPLES_PER_TICK as u64, Ordering::Relaxed)
-                        + SAMPLES_PER_TICK as u64;
+                    let total_samples =
+                        samples_c.fetch_add(SAMPLES_PER_TICK as u64, Ordering::Relaxed)
+                            + SAMPLES_PER_TICK as u64;
                     let total_bytes =
                         bytes_c.fetch_add(written_now, Ordering::Relaxed) + written_now;
 
                     ticks_since_flush += 1;
                     if ticks_since_flush >= 50 {
-                        let _ = main_wav.sync_header();
+                        if let Err(err) = main_wav.sync_header() {
+                            if !disk_err_reported.swap(true, Ordering::Relaxed) {
+                                emit_audio_error(
+                                    &app,
+                                    format!(
+                                        "Error sincronizando archivo WAV ({}): {}",
+                                        audio_path_display, err
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(ref mut mw) = mic_wav {
                             let _ = mw.sync_header();
                         }
@@ -777,8 +957,14 @@ impl AudioManager {
                         let _ = app.emit(
                             "audio://levels",
                             AudioLevelEvent {
-                                mic_level: mic_cap.as_ref().map(|c| c.current_level()).unwrap_or(0.0),
-                                sys_level: sys_cap.as_ref().map(|c| c.current_level()).unwrap_or(0.0),
+                                mic_level: mic_cap
+                                    .as_ref()
+                                    .map(|c| c.current_level())
+                                    .unwrap_or(0.0),
+                                sys_level: sys_cap
+                                    .as_ref()
+                                    .map(|c| c.current_level())
+                                    .unwrap_or(0.0),
                                 state: "recording".to_string(),
                                 elapsed_sec: total_samples as f64 / SAMPLE_RATE as f64,
                                 bytes_written: total_bytes,
@@ -793,8 +979,14 @@ impl AudioManager {
                         let _ = app.emit(
                             "audio://levels",
                             AudioLevelEvent {
-                                mic_level: mic_cap.as_ref().map(|c| c.current_level()).unwrap_or(0.0),
-                                sys_level: sys_cap.as_ref().map(|c| c.current_level()).unwrap_or(0.0),
+                                mic_level: mic_cap
+                                    .as_ref()
+                                    .map(|c| c.current_level())
+                                    .unwrap_or(0.0),
+                                sys_level: sys_cap
+                                    .as_ref()
+                                    .map(|c| c.current_level())
+                                    .unwrap_or(0.0),
                                 state: "paused".to_string(),
                                 elapsed_sec: total_samples as f64 / SAMPLE_RATE as f64,
                                 bytes_written: total_bytes,
@@ -877,7 +1069,8 @@ impl AudioManager {
         if let Some(h) = sess.writer_handle.take() {
             let _ = h.join();
         }
-        let duration_sec = sess.samples_written.load(Ordering::Relaxed) as f64 / SAMPLE_RATE as f64;
+        let duration_sec =
+            sess.samples_written.load(Ordering::Relaxed) as f64 / SAMPLE_RATE as f64;
         let _ = sess.bytes_written.load(Ordering::Relaxed);
 
         Ok(RecordingResult {
@@ -915,11 +1108,37 @@ fn sanitize_slug(input: &str) -> String {
 
 #[cfg(target_os = "linux")]
 pub fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
+    // Ensure parec is also present so we fail early with a clear diagnostic if pulseaudio-utils is missing
+    let parec_check = Command::new("parec").arg("--version").output();
+    if let Err(e) = parec_check {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Err(
+                "Falta 'parec' (paquete pulseaudio-utils). Instálalo con 'sudo apt install pulseaudio-utils' (Debian/Ubuntu) o 'sudo dnf install pulseaudio-utils' (Fedora).".to_string(),
+            );
+        }
+    }
+
     let info_out = Command::new("pactl")
         .env("LC_ALL", "C")
         .arg("info")
         .output()
-        .map_err(|e| format!("Error ejecutando pactl info: {}", e))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "Falta 'pactl' (paquete pulseaudio-utils). Instálalo con 'sudo apt install pulseaudio-utils' (Debian/Ubuntu) o 'sudo dnf install pulseaudio-utils' (Fedora).".to_string()
+            } else {
+                format!("Error ejecutando pactl info: {}", e)
+            }
+        })?;
+
+    if !info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&info_out.stderr);
+        return Err(format!(
+            "No se pudo conectar con el servidor de audio PipeWire / PulseAudio (pactl info devolvió {:?}: {}).",
+            info_out.status.code(),
+            stderr.trim()
+        ));
+    }
+
     let info_text = String::from_utf8_lossy(&info_out.stdout);
     let mut default_source: Option<String> = None;
     let mut default_sink: Option<String> = None;
@@ -932,62 +1151,112 @@ pub fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
     }
     let default_monitor_name = default_sink.map(|s| format!("{}.monitor", s));
 
+    let mut mics = Vec::new();
+    let mut monitors = Vec::new();
+
     let sources_out = Command::new("pactl")
         .env("LC_ALL", "C")
         .args(["--format=json", "list", "sources"])
         .output()
         .map_err(|e| format!("Error ejecutando pactl list sources: {}", e))?;
+
     let raw_json = String::from_utf8_lossy(&sources_out.stdout);
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw_json)
-        .map_err(|e| format!("Error parseando JSON de pactl: {}", e))?;
+    if sources_out.status.success() {
+        if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_json) {
+            for item in parsed {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let description = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&name)
+                    .to_string();
+                let state = item
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("UNKNOWN")
+                    .to_string();
+                let is_monitor = name.ends_with(".monitor")
+                    || item
+                        .get("monitor_source")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
 
-    let mut mics = Vec::new();
-    let mut monitors = Vec::new();
-
-    for item in parsed {
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() {
-            continue;
+                if is_monitor {
+                    let is_default = default_monitor_name.as_deref() == Some(name.as_str());
+                    monitors.push(AudioSourceInfo {
+                        name,
+                        description,
+                        is_monitor: true,
+                        is_default,
+                        state,
+                    });
+                } else {
+                    let is_default = default_source.as_deref() == Some(name.as_str());
+                    mics.push(AudioSourceInfo {
+                        name,
+                        description,
+                        is_monitor: false,
+                        is_default,
+                        state,
+                    });
+                }
+            }
         }
-        let description = item
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&name)
-            .to_string();
-        let state = item
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN")
-            .to_string();
-        let is_monitor = name.ends_with(".monitor")
-            || item
-                .get("monitor_source")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
+    }
 
-        if is_monitor {
-            let is_default = default_monitor_name.as_deref() == Some(name.as_str());
-            monitors.push(AudioSourceInfo {
-                name,
-                description,
-                is_monitor: true,
-                is_default,
-                state,
-            });
-        } else {
-            let is_default = default_source.as_deref() == Some(name.as_str());
-            mics.push(AudioSourceInfo {
-                name,
-                description,
-                is_monitor: false,
-                is_default,
-                state,
-            });
+    // Fallback for older PulseAudio (< 16.0) without `--format=json`
+    if mics.is_empty() && monitors.is_empty() {
+        let short_out = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["list", "short", "sources"])
+            .output()
+            .map_err(|e| format!("Error ejecutando pactl list short sources: {}", e))?;
+        if !short_out.status.success() {
+            let err_txt = String::from_utf8_lossy(&short_out.stderr);
+            return Err(format!(
+                "Error listando fuentes de audio de PulseAudio/PipeWire: {}",
+                err_txt.trim()
+            ));
+        }
+        let short_txt = String::from_utf8_lossy(&short_out.stdout);
+        for line in short_txt.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let Some(&name_raw) = cols.get(1) else {
+                continue;
+            };
+            let name = name_raw.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let state = cols.get(4).copied().unwrap_or("AVAILABLE").trim().to_string();
+            let is_monitor = name.ends_with(".monitor");
+            if is_monitor {
+                let is_default = default_monitor_name.as_deref() == Some(name.as_str());
+                monitors.push(AudioSourceInfo {
+                    description: format!("{} (Monitor)", name),
+                    name,
+                    is_monitor: true,
+                    is_default,
+                    state,
+                });
+            } else {
+                let is_default = default_source.as_deref() == Some(name.as_str());
+                mics.push(AudioSourceInfo {
+                    description: name.clone(),
+                    name,
+                    is_monitor: false,
+                    is_default,
+                    state,
+                });
+            }
         }
     }
 
@@ -1019,34 +1288,36 @@ pub fn list_audio_devices() -> Result<AudioDevicesResponse, String> {
     let default_out_name = host.default_output_device().and_then(|d| d.name().ok());
 
     let mut mics = Vec::new();
-    if let Ok(inputs) = host.input_devices() {
-        for dev in inputs {
-            if let Ok(name) = dev.name() {
-                let is_default = default_in_name.as_deref() == Some(name.as_str());
-                mics.push(AudioSourceInfo {
-                    name: name.clone(),
-                    description: name,
-                    is_monitor: false,
-                    is_default,
-                    state: "AVAILABLE".to_string(),
-                });
-            }
+    let inputs = host
+        .input_devices()
+        .map_err(|e| format!("Error accediendo a micrófonos WASAPI en Windows: {}", e))?;
+    for dev in inputs {
+        if let Ok(name) = dev.name() {
+            let is_default = default_in_name.as_deref() == Some(name.as_str());
+            mics.push(AudioSourceInfo {
+                name: name.clone(),
+                description: name,
+                is_monitor: false,
+                is_default,
+                state: "AVAILABLE".to_string(),
+            });
         }
     }
 
     let mut monitors = Vec::new();
-    if let Ok(outputs) = host.output_devices() {
-        for dev in outputs {
-            if let Ok(name) = dev.name() {
-                let is_default = default_out_name.as_deref() == Some(name.as_str());
-                monitors.push(AudioSourceInfo {
-                    name: name.clone(),
-                    description: format!("{} (Loopback)", name),
-                    is_monitor: true,
-                    is_default,
-                    state: "AVAILABLE".to_string(),
-                });
-            }
+    let outputs = host
+        .output_devices()
+        .map_err(|e| format!("Error accediendo a salidas de audio WASAPI en Windows: {}", e))?;
+    for dev in outputs {
+        if let Ok(name) = dev.name() {
+            let is_default = default_out_name.as_deref() == Some(name.as_str());
+            monitors.push(AudioSourceInfo {
+                name: name.clone(),
+                description: format!("{} (Loopback)", name),
+                is_monitor: true,
+                is_default,
+                state: "AVAILABLE".to_string(),
+            });
         }
     }
 
@@ -1090,7 +1361,10 @@ mod tests {
         assert_eq!(&hdr[8..12], b"WAVE");
         assert_eq!(&hdr[36..40], b"data");
         assert_eq!(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 32_036);
-        assert_eq!(u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]), 32_000);
+        assert_eq!(
+            u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]),
+            32_000
+        );
     }
 
     #[test]
@@ -1102,10 +1376,13 @@ mod tests {
     #[test]
     fn resampler_downmixes_and_resamples_48k_to_16k() {
         let mut r = StreamingResampler::new(48_000, 16_000, 2);
-        // 480 stereo frames (960 samples) at 48 kHz = 10 ms -> 160 samples at 16 kHz
         let input = vec![0.5_f32; 480 * 2];
         let out = r.process_f32(&input);
-        assert!((158..=161).contains(&out.len()), "got {} samples", out.len());
+        assert!(
+            (158..=161).contains(&out.len()),
+            "got {} samples",
+            out.len()
+        );
         assert!((out[10] - 16383).abs() <= 2);
     }
 }

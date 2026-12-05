@@ -9,6 +9,7 @@ import type {
   SessionDetail,
   SessionSummary,
   SetupStatus,
+  SystemDiagnosticsReport,
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:8765';
@@ -41,6 +42,7 @@ export function getBackendLogs(): Promise<string[]> {
 
 export const tauriSetup = {
   getStatus: () => invoke<SetupStatus>('get_setup_status'),
+  runDiagnostics: () => invoke<SystemDiagnosticsReport>('run_system_diagnostics'),
   installPythonBackend: () => invoke<string>('install_python_backend'),
   saveOnboardingPrefs: (params: {
     hfToken: string | null;

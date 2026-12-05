@@ -4,11 +4,23 @@ import json
 import sqlite3
 import threading
 import uuid
+import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from config import DB_FILE
+
+def _default_db_file() -> Path:
+    try:
+        from config import DB_FILE
+
+        return DB_FILE
+    except Exception:
+        if sys.platform.startswith("linux"):
+            return Path.home() / ".local" / "share" / "meet-transcript" / "transcripts.db"
+        local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        return local / "meet-transcript" / "transcripts.db"
 
 
 def _utc_now() -> str:
@@ -53,9 +65,10 @@ def merge_dual_track_segments(
 
 
 class TranscriptDB:
-    def __init__(self, db_path: Path = DB_FILE) -> None:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        resolved = db_path if db_path is not None else _default_db_file()
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(resolved), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         self._init_schema()
@@ -81,6 +94,7 @@ class TranscriptDB:
                     progress REAL DEFAULT 0,
                     offset_ms INTEGER DEFAULT 0,
                     error_message TEXT,
+                    warning_message TEXT,
                     raw_mic_segments_json TEXT,
                     raw_sys_segments_json TEXT
                 );
@@ -107,6 +121,12 @@ class TranscriptDB:
                 CREATE INDEX IF NOT EXISTS idx_segments_session ON segments(session_id, idx);
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "warning_message" not in existing_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN warning_message TEXT")
 
     def create_session(
         self,
@@ -156,6 +176,7 @@ class TranscriptDB:
         progress: Optional[float] = None,
         duration_sec: Optional[float] = None,
         error_message: Optional[str] = None,
+        warning_message: Optional[str] = None,
     ) -> None:
         fields = ["status = ?"]
         values: List[Any] = [status]
@@ -171,6 +192,9 @@ class TranscriptDB:
         if error_message is not None:
             fields.append("error_message = ?")
             values.append(error_message)
+        if warning_message is not None:
+            fields.append("warning_message = ?")
+            values.append(warning_message)
         values.append(session_id)
 
         with self._lock, self._conn:
@@ -187,6 +211,7 @@ class TranscriptDB:
         raw_mic_segments: Optional[List[Dict[str, Any]]] = None,
         raw_sys_segments: Optional[List[Dict[str, Any]]] = None,
         local_speaker_name: str = "Salva",
+        warning_message: Optional[str] = None,
     ) -> None:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM segments WHERE session_id = ?", (session_id,))
@@ -231,12 +256,14 @@ class TranscriptDB:
                     phase = 'done',
                     progress = 100.0,
                     error_message = NULL,
+                    warning_message = ?,
                     raw_mic_segments_json = ?,
                     raw_sys_segments_json = ?
                 WHERE id = ?
                 """,
                 (
                     duration_sec,
+                    warning_message,
                     json.dumps(raw_mic_segments, ensure_ascii=False) if raw_mic_segments is not None else None,
                     json.dumps(raw_sys_segments, ensure_ascii=False) if raw_sys_segments is not None else None,
                     session_id,
@@ -248,7 +275,8 @@ class TranscriptDB:
             rows = self._conn.execute(
                 """
                 SELECT s.id, s.title, s.created_at, s.duration_sec, s.mode, s.audio_path,
-                       s.language, s.model, s.status, s.phase, s.progress, s.offset_ms, s.error_message,
+                       s.language, s.model, s.status, s.phase, s.progress, s.offset_ms,
+                       s.error_message, s.warning_message,
                        (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id) AS segment_count,
                        (SELECT COUNT(*) FROM speakers k WHERE k.session_id = s.id) AS speaker_count
                 FROM sessions s
@@ -263,7 +291,7 @@ class TranscriptDB:
                 """
                 SELECT s.id, s.title, s.created_at, s.duration_sec, s.mode, s.audio_path,
                        s.mic_audio_path, s.system_audio_path, s.language, s.model, s.status,
-                       s.phase, s.progress, s.offset_ms, s.error_message
+                       s.phase, s.progress, s.offset_ms, s.error_message, s.warning_message
                 FROM sessions s
                 WHERE s.id = ?
                 """,
@@ -277,7 +305,7 @@ class TranscriptDB:
                 """
                 SELECT id, title, created_at, duration_sec, mode, audio_path,
                        mic_audio_path, system_audio_path, language, model, status,
-                       phase, progress, offset_ms, error_message
+                       phase, progress, offset_ms, error_message, warning_message
                 FROM sessions WHERE id = ?
                 """,
                 (session_id,),

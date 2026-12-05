@@ -2,6 +2,7 @@
   import { listen } from '@tauri-apps/api/event';
   import {
     Activity,
+    AlertCircle,
     AlertTriangle,
     FileAudio,
     Loader2,
@@ -9,10 +10,18 @@
     Settings,
     X,
   } from '@lucide/svelte';
-  import { backendApi, getBackendLogs, getBaseUrl, initBackend, tauriSetup, withApiToken } from './lib/api';
+  import {
+    backendApi,
+    getBackendLogs,
+    getBaseUrl,
+    initBackend,
+    tauriSetup,
+    withApiToken,
+  } from './lib/api';
   import { formatDateShort, formatDuration } from './lib/format';
   import type {
     AppSettings,
+    AudioErrorEvent,
     AudioLevelEvent,
     GpuStats,
     JobProgressEvent,
@@ -20,6 +29,7 @@
     SessionSummary,
     SetupStatus,
   } from './lib/types';
+  import DiagnosticsModal from './lib/components/DiagnosticsModal.svelte';
   import GpuMonitor from './lib/components/GpuMonitor.svelte';
   import OnboardingWizard from './lib/components/OnboardingWizard.svelte';
   import QueueView from './lib/components/QueueView.svelte';
@@ -41,9 +51,16 @@
   let gpu = $state<GpuStats | null>(null);
   let hfTokenConfigured = $state(true);
   let gpuWarningDismissed = $state(false);
+  let audioErrorBanner = $state<string | null>(null);
   let settingsOpen = $state(false);
+  let diagnosticsOpen = $state(false);
   let setupStatus = $state<SetupStatus | null>(null);
   let onboardingOpen = $state(false);
+  let pendingOnboardingPrefs = $state<{
+    hfToken: string;
+    localSpeakerName: string;
+    dontShowAgain: boolean;
+  } | null>(null);
   let progressMap = $state<Record<string, JobProgressEvent>>({});
   let logs = $state<string[]>([]);
   let toast = $state<{ msg: string; isError: boolean } | null>(null);
@@ -60,7 +77,7 @@
     toast = { msg, isError };
     setTimeout(() => {
       if (toast?.msg === msg) toast = null;
-    }, 4500);
+    }, 5500);
   }
 
   async function refreshAll() {
@@ -95,6 +112,19 @@
     await initBackend();
     startupStatus = 'Cargando configuración y detectando hardware...';
     await refreshAll();
+
+    if (pendingOnboardingPrefs && settings) {
+      const prefs = pendingOnboardingPrefs;
+      pendingOnboardingPrefs = null;
+      settings = await backendApi.saveSettings({
+        ...settings,
+        hf_token: prefs.hfToken || settings.hf_token,
+        local_speaker_name: prefs.localSpeakerName || settings.local_speaker_name,
+        onboarding_completed: prefs.dontShowAgain,
+      });
+      await refreshAll();
+    }
+
     backendReady = true;
 
     const wsUrl = withApiToken(getBaseUrl().replace('http://', 'ws://') + '/ws');
@@ -116,8 +146,16 @@
             }
             if (jp.status === 'done' || jp.status === 'error' || jp.status === 'cancelled') {
               sessions = await backendApi.listSessions();
-              if (jp.status === 'done' && selectedSession?.id === jp.session_id) {
+              if (selectedSession?.id === jp.session_id) {
                 selectedSession = await backendApi.getSession(jp.session_id);
+              }
+              if (jp.status === 'done' && jp.warning) {
+                notify(
+                  'Transcripción completada sin diarización (revisa el aviso de Hugging Face en la sesión)',
+                  true,
+                );
+              } else if (jp.status === 'error') {
+                notify(`Error en transcripción: ${jp.message}`, true);
               }
             }
           }
@@ -136,7 +174,7 @@
     backendError = null;
     backendReady = false;
     try {
-      startupStatus = 'Comprobando entorno Python y GPU...';
+      startupStatus = 'Comprobando entorno Python, audio y GPU...';
       const status = await tauriSetup.getStatus();
       setupStatus = status;
       if (!status.python_ready || !status.onboarding_completed) {
@@ -157,6 +195,7 @@
 
   $effect(() => {
     let unlistenAudio: (() => void) | null = null;
+    let unlistenAudioErr: (() => void) | null = null;
     let unlistenBackendStatus: (() => void) | null = null;
     let unlistenBackendLog: (() => void) | null = null;
     wsDisposed = false;
@@ -165,6 +204,13 @@
       levels = event.payload;
     }).then((fn) => {
       unlistenAudio = fn;
+    });
+
+    listen<AudioErrorEvent>('audio://error', (event) => {
+      audioErrorBanner = event.payload.message;
+      notify(event.payload.message, true);
+    }).then((fn) => {
+      unlistenAudioErr = fn;
     });
 
     listen<string>('backend://status', (event) => {
@@ -185,6 +231,7 @@
       wsDisposed = true;
       activeWs?.close();
       unlistenAudio?.();
+      unlistenAudioErr?.();
       unlistenBackendStatus?.();
       unlistenBackendLog?.();
     };
@@ -208,15 +255,26 @@
           <p class="text-[10px] text-slate-400">WhisperX Studio</p>
         </div>
       </div>
-      <button
-        type="button"
-        onclick={() => (settingsOpen = true)}
-        title="Ajustes"
-        aria-label="Abrir ajustes"
-        class="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-      >
-        <Settings class="h-4 w-4" />
-      </button>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          onclick={() => (diagnosticsOpen = true)}
+          title="Diagnóstico del sistema"
+          aria-label="Abrir diagnóstico del sistema"
+          class="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+        >
+          <Activity class="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onclick={() => (settingsOpen = true)}
+          title="Ajustes"
+          aria-label="Abrir ajustes"
+          class="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        >
+          <Settings class="h-4 w-4" />
+        </button>
+      </div>
     </div>
 
     <!-- Primary Nav -->
@@ -277,7 +335,9 @@
               {#if s.status === 'processing' || s.status === 'queued'}
                 <Loader2 class="h-3 w-3 shrink-0 animate-spin text-sky-400" />
               {:else if s.status === 'error'}
-                <AlertTriangle class="h-3 w-3 shrink-0 text-rose-400" />
+                <AlertCircle class="h-3 w-3 shrink-0 text-rose-400" />
+              {:else if s.warning_message}
+                <AlertTriangle class="h-3 w-3 shrink-0 text-amber-400" />
               {:else}
                 <FileAudio class="h-3 w-3 shrink-0 text-slate-500" />
               {/if}
@@ -299,6 +359,32 @@
 
   <!-- Main Workspace -->
   <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    {#if audioErrorBanner}
+      <div class="flex items-center justify-between gap-3 border-b border-rose-500/40 bg-rose-500/15 px-5 py-2.5 text-xs text-rose-100">
+        <span class="flex items-center gap-2">
+          <AlertCircle class="h-4 w-4 shrink-0 text-rose-400" />
+          <span>{audioErrorBanner}</span>
+        </span>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onclick={() => (diagnosticsOpen = true)}
+            class="rounded bg-rose-700 px-2.5 py-1 font-medium text-white hover:bg-rose-600"
+          >
+            Diagnóstico
+          </button>
+          <button
+            type="button"
+            onclick={() => (audioErrorBanner = null)}
+            aria-label="Cerrar alerta de audio"
+            class="rounded p-1 text-rose-200 hover:bg-rose-500/20"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    {/if}
+
     {#if backendReady && gpu?.gpu_warning && !gpuWarningDismissed}
       <div class="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-200">
         <span class="flex items-center gap-2">
@@ -337,7 +423,7 @@
     {#if backendReady && !hfTokenConfigured}
       <div class="flex items-center justify-between border-b border-sky-500/30 bg-sky-500/10 px-5 py-2 text-xs text-sky-200">
         <span>
-          Falta configurar tu token de Hugging Face para la diarización PyAnnote.
+          Falta configurar tu token de Hugging Face para la diarización PyAnnote (puedes transcribir igualmente sin separación de hablantes).
         </span>
         <button
           type="button"
@@ -364,7 +450,7 @@
               </summary>
               <div class="mt-2 max-h-48 overflow-y-auto font-mono text-[11px] leading-relaxed text-slate-300">
                 {#each startupLogs as line}
-                  <div class="break-all">{line}</div>
+                  <div class="break-words whitespace-pre-wrap">{line}</div>
                 {/each}
               </div>
             </details>
@@ -384,6 +470,14 @@
               class="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
             >
               Abrir asistente de instalación
+            </button>
+            <button
+              type="button"
+              onclick={() => (diagnosticsOpen = true)}
+              class="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+            >
+              <Activity class="h-3.5 w-3.5" />
+              Diagnóstico del sistema
             </button>
           </div>
         </div>
@@ -405,7 +499,7 @@
               {#if showStartupLogs}
                 <div class="mt-2 max-h-48 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80 p-3 font-mono text-[11px] text-slate-300">
                   {#each startupLogs as line}
-                    <div class="break-all">{line}</div>
+                    <div class="break-words whitespace-pre-wrap">{line}</div>
                   {/each}
                 </div>
               {/if}
@@ -455,6 +549,8 @@
             activeTab = 'record';
             refreshAll();
           }}
+          onOpenSettings={() => (settingsOpen = true)}
+          onOpenDiagnostics={() => (diagnosticsOpen = true)}
           onNotify={notify}
         />
       {/if}
@@ -478,6 +574,7 @@
           notify(`Error abriendo asistente: ${err}`, true);
         }
       }}
+      onOpenDiagnostics={() => (diagnosticsOpen = true)}
       onNotify={notify}
     />
   {/if}
@@ -505,9 +602,12 @@
           });
           settings = updated;
           await refreshAll();
+        } else {
+          pendingOnboardingPrefs = prefs;
         }
         onboardingOpen = false;
       }}
+      onOpenDiagnostics={() => (diagnosticsOpen = true)}
       onClose={() => {
         if (setupStatus?.python_ready) onboardingOpen = false;
       }}
@@ -515,20 +615,26 @@
     />
   {/if}
 
+  <DiagnosticsModal
+    open={diagnosticsOpen}
+    onClose={() => (diagnosticsOpen = false)}
+    onNotify={notify}
+  />
+
   {#if toast}
     <div
       role="region"
       aria-label="Notificaciones"
-      class="fixed right-5 bottom-5 z-50 flex items-center gap-3 rounded-xl border px-4 py-3 text-xs font-medium shadow-xl {toast.isError
+      class="fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-3 rounded-xl border px-4 py-3 text-xs font-medium shadow-xl {toast.isError
         ? 'border-rose-500/40 bg-rose-950 text-rose-200'
         : 'border-sky-500/40 bg-slate-900 text-slate-100'}"
     >
-      <span>{toast.msg}</span>
+      <span class="leading-snug">{toast.msg}</span>
       <button
         type="button"
         onclick={() => (toast = null)}
         aria-label="Cerrar notificación"
-        class="rounded p-0.5 text-slate-400 hover:text-white"
+        class="shrink-0 rounded p-0.5 text-slate-400 hover:text-white"
       >
         <X class="h-3.5 w-3.5" />
       </button>

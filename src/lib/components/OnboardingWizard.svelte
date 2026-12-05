@@ -1,6 +1,8 @@
 <script lang="ts">
   import { listen } from '@tauri-apps/api/event';
   import {
+    Activity,
+    AlertCircle,
     AlertTriangle,
     ArrowLeft,
     ArrowRight,
@@ -31,11 +33,12 @@
       localSpeakerName: string;
       dontShowAgain: boolean;
     }) => Promise<void>;
+    onOpenDiagnostics?: () => void;
     onClose: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
-  let { status, open, onPythonReady, onComplete, onClose, onNotify }: Props = $props();
+  let { status, open, onPythonReady, onComplete, onOpenDiagnostics, onClose, onNotify }: Props = $props();
 
   let step = $state<1 | 2 | 3>(1);
   let installing = $state(false);
@@ -50,6 +53,16 @@
   let dontShowAgain = $state(true);
   let copiedUrl = $state<string | null>(null);
   let finishing = $state(false);
+
+  const visiblePreflightIssues = $derived(
+    (status.preflight_issues ?? []).filter(
+      (chk) => chk.id !== 'gpu' || (chk.status === 'warning' && Boolean(status.nvidia_gpu)),
+    ),
+  );
+
+  const hasBlockingOsIssue = $derived(
+    visiblePreflightIssues.some((chk) => chk.id === 'os_runtime' && chk.status === 'error'),
+  );
 
   $effect(() => {
     if (open) {
@@ -72,7 +85,7 @@
     listen<SetupProgressEvent>('setup://progress', (ev) => {
       progressEvent = ev.payload;
       if (ev.payload.log) {
-        installLogs = [...installLogs.slice(-120), ev.payload.log];
+        installLogs = [...installLogs.slice(-150), ev.payload.log];
       }
     }).then((fn) => {
       unlisten = fn;
@@ -97,15 +110,31 @@
 
     try {
       await tauriSetup.installPythonBackend();
-      pythonInstalled = true;
       await onPythonReady();
-      onNotify('Motor WhisperX instalado correctamente');
+      pythonInstalled = true;
+      onNotify('Motor WhisperX instalado y verificado correctamente');
       step = 2;
     } catch (err) {
       installError = String(err);
-      onNotify(`Error instalando backend WhisperX: ${err}`, true);
+      showLogs = true;
+      onNotify(`Error instalando o iniciando WhisperX: ${err}`, true);
     } finally {
       installing = false;
+    }
+  }
+
+  async function copyInstallError() {
+    if (!installError) return;
+    const text = [
+      `Sistema: ${status.os} | GPU: ${status.nvidia_gpu ?? 'CPU'} (${status.nvidia_driver ?? 'N/D'})`,
+      `Error:\n${installError}`,
+      installLogs.length ? `\nLogs de instalación:\n${installLogs.join('\n')}` : '',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify('Detalle del error copiado al portapapeles');
+    } catch {
+      onNotify('No se pudo copiar automáticamente al portapapeles', true);
     }
   }
 
@@ -166,16 +195,28 @@
             </p>
           </div>
         </div>
-        {#if pythonInstalled}
-          <button
-            type="button"
-            onclick={onClose}
-            aria-label="Cerrar asistente"
-            class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        {/if}
+        <div class="flex items-center gap-2">
+          {#if onOpenDiagnostics}
+            <button
+              type="button"
+              onclick={onOpenDiagnostics}
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            >
+              <Activity class="h-3.5 w-3.5 text-sky-400" />
+              Diagnóstico
+            </button>
+          {/if}
+          {#if pythonInstalled}
+            <button
+              type="button"
+              onclick={onClose}
+              aria-label="Cerrar asistente"
+              class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          {/if}
+        </div>
       </div>
 
       <!-- Stepper Tabs -->
@@ -212,6 +253,34 @@
               </p>
             </div>
 
+            <!-- Preflight warnings / errors (VC++, pulseaudio-utils, disk space, old driver) -->
+            {#if visiblePreflightIssues.length > 0}
+              <div class="space-y-2">
+                {#each visiblePreflightIssues as issue}
+                  <div
+                    class="flex items-start gap-2.5 rounded-xl border p-3.5 {issue.status === 'error'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-200'}"
+                  >
+                    {#if issue.status === 'error'}
+                      <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                    {:else}
+                      <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    {/if}
+                    <div class="space-y-1">
+                      <div class="font-semibold">{issue.title}</div>
+                      <p class="text-[11px] leading-relaxed">{issue.summary}</p>
+                      {#if issue.remediation}
+                        <p class="rounded-lg bg-slate-950/60 p-2 text-[11px] leading-relaxed text-slate-200">
+                          <strong>Solución:</strong> {issue.remediation}
+                        </p>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
             <!-- Hardware detection summary -->
             {#if status.nvidia_gpu}
               <div class="flex items-start gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-200">
@@ -220,9 +289,10 @@
                   <div class="font-semibold">
                     GPU NVIDIA detectada: {status.nvidia_gpu}
                     {#if status.vram_mb}({Math.round(status.vram_mb / 1024)} GB VRAM){/if}
+                    {#if status.nvidia_driver}· Driver {status.nvidia_driver}{/if}
                   </div>
                   <p class="mt-0.5 text-[11px] text-emerald-300/90">
-                    El instalador configurará automáticamente PyTorch con aceleración <strong>CUDA</strong> para transcribir a máxima velocidad.
+                    El instalador configurará automáticamente PyTorch con aceleración <strong>CUDA</strong> compatible con tu controlador.
                   </p>
                 </div>
               </div>
@@ -232,7 +302,7 @@
                 <div>
                   <div class="font-semibold">No se detectó GPU NVIDIA compatible con CUDA</div>
                   <p class="mt-0.5 text-[11px] text-amber-300/90">
-                    Se instalará la versión para <strong>CPU</strong>. Funcionará sin tarjeta gráfica, pero las transcripciones pueden ir <strong>muy lentas</strong> (se recomendará automáticamente el modelo <code>small</code>).
+                    Se instalará la versión ligera para <strong>CPU</strong>. Funcionará sin tarjeta gráfica, pero las transcripciones pueden ir <strong>más lentas</strong> (se recomendará automáticamente el modelo <code>small</code> o <code>medium</code>).
                   </p>
                 </div>
               </div>
@@ -243,7 +313,7 @@
               <div class="mb-2 font-semibold text-slate-200">Qué hace este paso automáticamente:</div>
               <ol class="list-inside list-decimal space-y-1.5 text-[11px] text-slate-300">
                 <li>Prepara el gestor rápido <code>uv</code> y descarga Python 3.11 en una carpeta local privada de la app.</li>
-                <li>Instala PyTorch ({status.nvidia_gpu ? 'con CUDA para tu GPU NVIDIA' : 'modo CPU'}).</li>
+                <li>Instala PyTorch ({status.nvidia_gpu ? 'con soporte CUDA compatible con tu driver' : 'modo CPU ligero'}).</li>
                 <li>Instala WhisperX, PyAnnote (diarización de hablantes), FastAPI y FFmpeg embebido.</li>
               </ol>
             </div>
@@ -254,7 +324,7 @@
                 <div>
                   <div class="font-semibold">Motor WhisperX listo para usar</div>
                   {#if status.python_path}
-                    <div class="mt-0.5 font-mono text-[11px] text-emerald-300/80">{status.python_path}</div>
+                    <div class="mt-0.5 font-mono text-[11px] break-all text-emerald-300/80">{status.python_path}</div>
                   {/if}
                 </div>
               </div>
@@ -265,12 +335,41 @@
                     <span class="font-semibold text-sky-300">{progressEvent.title}</span>
                     <span class="font-mono text-slate-300">{progressEvent.progress.toFixed(0)}%</span>
                   </div>
-                  <p class="text-[11px] text-slate-300">{progressEvent.explanation}</p>
+                  <p class="text-[11px] break-words whitespace-pre-wrap text-slate-300">{progressEvent.explanation}</p>
                   <div class="h-2 w-full overflow-hidden rounded-full bg-slate-800">
                     <div
                       class="h-full bg-sky-500 transition-all duration-300"
                       style="width: {Math.min(100, Math.max(4, progressEvent.progress))}%"
                     ></div>
+                  </div>
+                </div>
+              {/if}
+
+              {#if installError}
+                <div class="space-y-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-[11px] text-rose-200">
+                  <div class="font-semibold text-rose-100">No se pudo completar la instalación:</div>
+                  <div class="max-h-44 overflow-y-auto rounded-lg bg-slate-950/70 p-2.5 font-mono leading-relaxed break-words whitespace-pre-wrap">
+                    {installError}
+                  </div>
+                  <div class="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onclick={copyInstallError}
+                      class="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-950/60 px-2.5 py-1.5 font-medium text-rose-100 hover:bg-rose-900/60"
+                    >
+                      <Copy class="h-3.5 w-3.5" />
+                      Copiar informe del error
+                    </button>
+                    {#if onOpenDiagnostics}
+                      <button
+                        type="button"
+                        onclick={onOpenDiagnostics}
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
+                      >
+                        <Activity class="h-3.5 w-3.5 text-sky-400" />
+                        Ver diagnóstico del sistema
+                      </button>
+                    {/if}
                   </div>
                 </div>
               {/if}
@@ -289,18 +388,12 @@
                     <span class="text-sky-400">{showLogs ? 'Ocultar' : 'Mostrar'}</span>
                   </button>
                   {#if showLogs}
-                    <div class="max-h-36 overflow-y-auto border-t border-slate-800 p-3 font-mono text-[10px] leading-relaxed text-slate-300">
+                    <div class="max-h-40 overflow-y-auto border-t border-slate-800 p-3 font-mono text-[10px] leading-relaxed text-slate-300">
                       {#each installLogs as line}
-                        <div class="truncate">{line}</div>
+                        <div class="py-0.5 break-words whitespace-pre-wrap">{line}</div>
                       {/each}
                     </div>
                   {/if}
-                </div>
-              {/if}
-
-              {#if installError}
-                <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-[11px] whitespace-pre-wrap text-rose-200">
-                  <strong>Error:</strong> {installError}
                 </div>
               {/if}
             {/if}
@@ -316,7 +409,7 @@
                   API Key de Hugging Face para separación de hablantes
                 </h2>
                 <p class="mt-1 leading-relaxed text-slate-300">
-                  Para distinguir automáticamente quién habla en cada intervención (<code>SPEAKER_00</code>, <code>SPEAKER_01</code>...) mediante <strong>PyAnnote</strong>, necesitas un token gratuito de Hugging Face.
+                  Para distinguir automáticamente quién habla en cada intervención (<code>SPEAKER_00</code>, <code>SPEAKER_01</code>...) mediante <strong>PyAnnote</strong>, necesitas un token gratuito de Hugging Face. Si no lo configuras o falla, <strong>la transcripción se guardará igualmente sin diarización</strong>.
                 </p>
               </div>
             </div>
@@ -484,7 +577,7 @@
             {#if !pythonInstalled}
               <button
                 type="button"
-                disabled={installing}
+                disabled={installing || hasBlockingOsIssue}
                 onclick={startInstall}
                 class="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
               >
@@ -493,7 +586,7 @@
                   Instalando motor WhisperX...
                 {:else}
                   <Download class="h-3.5 w-3.5" />
-                  Instalar motor WhisperX
+                  {installError ? 'Reintentar instalación' : 'Instalar motor WhisperX'}
                 {/if}
               </button>
             {:else}

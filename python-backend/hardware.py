@@ -4,10 +4,12 @@ import ctypes
 import os
 import platform
 import shutil
+import site
+import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import pynvml  # provided by nvidia-ml-py
@@ -22,6 +24,118 @@ except Exception:
 
 _TORCH_PROBE_LOCK = threading.Lock()
 _TORCH_PROBE_CACHE: Optional[Dict[str, Any]] = None
+_RUNTIME_CONFIGURED = False
+_DLL_DIR_HANDLES: List[Any] = []
+
+
+def _candidate_site_packages() -> List[Path]:
+    dirs: List[Path] = []
+    try:
+        for p in site.getsitepackages():
+            path = Path(p)
+            if path.is_dir() and path not in dirs:
+                dirs.append(path)
+    except Exception:
+        pass
+
+    for entry in sys.path:
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.name == "site-packages" and p.is_dir() and p not in dirs:
+            dirs.append(p)
+
+    exe_dir = Path(sys.executable).resolve().parent
+    for rel in (
+        exe_dir / "Lib" / "site-packages",
+        exe_dir.parent / "Lib" / "site-packages",
+    ):
+        if rel.is_dir() and rel not in dirs:
+            dirs.append(rel)
+
+    return dirs
+
+
+def _install_windows_no_window_popen() -> None:
+    """Prevent child console tools (such as ffmpeg invoked by whisperx) from flashing black windows on Windows."""
+    if sys.platform != "win32":
+        return
+    if getattr(subprocess.Popen, "_meet_transcript_patched", False):
+        return
+
+    orig_popen = subprocess.Popen
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    class _QuietPopen(orig_popen):  # type: ignore[misc, valid-type]
+        _meet_transcript_patched = True
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            if "creationflags" not in kwargs or kwargs["creationflags"] == 0:
+                kwargs["creationflags"] = create_no_window
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _QuietPopen  # type: ignore[misc]
+
+
+def configure_native_runtime_paths() -> List[str]:
+    """Expose PyTorch/NVIDIA/Conda native DLL directories on PATH so ctranslate2 and torchaudio load cleanly."""
+    global _RUNTIME_CONFIGURED
+    added: List[str] = []
+
+    if sys.platform == "win32":
+        _install_windows_no_window_popen()
+
+    candidate_bins: List[Path] = []
+    exe_dir = Path(sys.executable).resolve().parent
+    env_root = exe_dir.parent if exe_dir.name.lower() in ("scripts", "bin") else exe_dir
+
+    if sys.platform == "win32":
+        for conda_sub in (
+            env_root / "Library" / "bin",
+            env_root / "Library" / "usr" / "bin",
+            env_root / "Scripts",
+            env_root / "bin",
+        ):
+            if conda_sub.is_dir():
+                candidate_bins.append(conda_sub)
+
+    for sp in _candidate_site_packages():
+        torch_lib = sp / "torch" / "lib"
+        if torch_lib.is_dir():
+            candidate_bins.append(torch_lib)
+        nvidia_root = sp / "nvidia"
+        if nvidia_root.is_dir():
+            sub_name = "bin" if sys.platform == "win32" else "lib"
+            for pkg_dir in nvidia_root.iterdir():
+                target = pkg_dir / sub_name
+                if target.is_dir():
+                    candidate_bins.append(target)
+
+    current_path = os.environ.get("PATH", "")
+    path_parts = [p for p in current_path.split(os.pathsep) if p]
+    norm_existing = {os.path.normcase(os.path.normpath(p)) for p in path_parts}
+
+    prepend: List[str] = []
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+
+    for folder in candidate_bins:
+        folder_str = str(folder)
+        norm = os.path.normcase(os.path.normpath(folder_str))
+        if norm not in norm_existing:
+            prepend.append(folder_str)
+            norm_existing.add(norm)
+            added.append(folder_str)
+        if sys.platform == "win32" and callable(add_dll_dir) and not _RUNTIME_CONFIGURED:
+            try:
+                _DLL_DIR_HANDLES.append(add_dll_dir(folder_str))
+            except Exception:
+                pass
+
+    if prepend:
+        os.environ["PATH"] = os.pathsep.join(prepend + path_parts)
+
+    _RUNTIME_CONFIGURED = True
+    return added
 
 
 def _read_linux_cpu_name() -> str:
@@ -145,11 +259,13 @@ def find_ffmpeg() -> Optional[str]:
         return on_path
 
     here = Path(__file__).resolve().parent
+    exe_parent = Path(sys.executable).resolve().parent
     for candidate in (
         here / exe_name,
         here / "bin" / exe_name,
         here.parent / exe_name,
-        Path(sys.executable).resolve().parent / exe_name,
+        exe_parent / exe_name,
+        exe_parent / "Library" / "bin" / exe_name,
     ):
         if candidate.exists():
             return str(candidate)
@@ -168,8 +284,9 @@ def find_ffmpeg() -> Optional[str]:
 
 def ensure_ffmpeg_in_path() -> Optional[str]:
     """Ensure an executable literally named ffmpeg / ffmpeg.exe is reachable on PATH."""
-    if shutil.which("ffmpeg"):
-        return shutil.which("ffmpeg")
+    existing = shutil.which("ffmpeg")
+    if existing:
+        return existing
 
     exe = find_ffmpeg()
     if not exe:
@@ -182,13 +299,22 @@ def ensure_ffmpeg_in_path() -> Optional[str]:
         parent = str(exe_path.parent)
     else:
         # imageio-ffmpeg names binaries like ffmpeg-win-x86_64-v7.1.exe; expose as ffmpeg(.exe)
-        shim_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache")) / "meet-transcript" / "bin"
+        base_cache = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache"))
+        shim_dir = base_cache / "meet-transcript" / "bin"
         shim_dir.mkdir(parents=True, exist_ok=True)
         shim_exe = shim_dir / expected_name
-        if not shim_exe.exists() or shim_exe.stat().st_size != exe_path.stat().st_size:
-            shutil.copy2(exe_path, shim_exe)
-            if sys.platform != "win32":
-                shim_exe.chmod(0o755)
+        try:
+            needs_copy = not shim_exe.exists() or shim_exe.stat().st_size != exe_path.stat().st_size
+            if needs_copy:
+                tmp_shim = shim_dir / f".{expected_name}.{os.getpid()}.tmp"
+                shutil.copy2(exe_path, tmp_shim)
+                if sys.platform != "win32":
+                    tmp_shim.chmod(0o755)
+                os.replace(tmp_shim, shim_exe)
+        except PermissionError:
+            # On Windows, if another ffmpeg shim instance is currently executing, keep using existing shim_exe
+            if not shim_exe.exists():
+                raise
         parent = str(shim_dir)
         exe = str(shim_exe)
 
@@ -206,6 +332,7 @@ def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
         if _TORCH_PROBE_CACHE is not None and not force_refresh:
             return dict(_TORCH_PROBE_CACHE)
 
+        configure_native_runtime_paths()
         info: Dict[str, Any] = {
             "torch_installed": False,
             "cuda_available": False,
@@ -313,6 +440,8 @@ def compute_recommended_profile(
 
 
 def build_no_gpu_warning(backend: str, vram_total_mb: int, ffmpeg_available: bool) -> Optional[str]:
+    if not ffmpeg_available:
+        return "No se encontró ffmpeg en el sistema. Es necesario para decodificar audios."
     if backend == "cpu":
         return (
             "No se ha detectado una GPU NVIDIA con CUDA. La transcripción se ejecutará en CPU "
@@ -323,6 +452,4 @@ def build_no_gpu_warning(backend: str, vram_total_mb: int, ffmpeg_available: boo
             f"GPU con poca VRAM ({round(vram_total_mb / 1024.0, 1)} GB). "
             "Se recomienda el modelo 'small' en int8 para evitar falta de memoria."
         )
-    if not ffmpeg_available:
-        return "No se encontró ffmpeg en el sistema. Es necesario para decodificar audios."
     return None

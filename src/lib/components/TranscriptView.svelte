@@ -1,9 +1,13 @@
 <script lang="ts">
   import {
+    Activity,
+    AlertCircle,
+    AlertTriangle,
     Check,
     Copy,
     Download,
     GitMerge,
+    KeyRound,
     Pencil,
     Play,
     Search,
@@ -20,10 +24,20 @@
     settings: AppSettings;
     onSessionUpdated: (detail: SessionDetail) => void;
     onSessionDeleted: (id: string) => void;
+    onOpenSettings?: () => void;
+    onOpenDiagnostics?: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
-  let { session, settings, onSessionUpdated, onSessionDeleted, onNotify }: Props = $props();
+  let {
+    session,
+    settings,
+    onSessionUpdated,
+    onSessionDeleted,
+    onOpenSettings,
+    onOpenDiagnostics,
+    onNotify,
+  }: Props = $props();
 
   let audioEl: HTMLAudioElement | null = $state(null);
   let currentTime = $state(0);
@@ -313,6 +327,71 @@
       {/if}
     </div>
   </header>
+
+  {#if session.status === 'error' || session.error_message}
+    <div class="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="flex items-start gap-2.5">
+          <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <div class="space-y-1">
+            <div class="font-semibold text-rose-100">La transcripción no pudo completarse</div>
+            <p class="leading-relaxed break-words whitespace-pre-wrap text-rose-200/95">
+              {session.error_message || 'Error inesperado durante el procesamiento del audio.'}
+            </p>
+          </div>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onclick={async () => {
+              await navigator.clipboard.writeText(session.error_message || '');
+              onNotify('Error copiado al portapapeles');
+            }}
+            class="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-950/60 px-2.5 py-1.5 font-medium text-rose-100 hover:bg-rose-900/60"
+          >
+            <Copy class="h-3.5 w-3.5" />
+            Copiar error
+          </button>
+          {#if onOpenDiagnostics}
+            <button
+              type="button"
+              onclick={onOpenDiagnostics}
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Activity class="h-3.5 w-3.5 text-sky-400" />
+              Diagnóstico del sistema
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {:else if session.warning_message}
+    <div class="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="flex items-start gap-2.5">
+          <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div class="space-y-0.5">
+            <div class="font-semibold text-amber-100">
+              Transcripción guardada sin separación automática de hablantes
+            </div>
+            <p class="leading-relaxed break-words whitespace-pre-wrap text-amber-200/95">
+              {session.warning_message}
+            </p>
+          </div>
+        </div>
+        {#if onOpenSettings}
+          <button
+            type="button"
+            onclick={onOpenSettings}
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-500"
+          >
+            <KeyRound class="h-3.5 w-3.5" />
+            Revisar token HF
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   <!-- Main Split: Segments + Speaker Customization Sidebar -->
   <div class="grid min-h-0 flex-1 gap-4 lg:grid-cols-[1fr_320px]">

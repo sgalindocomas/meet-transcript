@@ -68,6 +68,10 @@ export interface AudioLevelEvent {
   bytes_written: number;
 }
 
+export interface AudioErrorEvent {
+  message: string;
+}
+
 export interface RecordingResult {
   title: string;
   mode: RecordingMode;
@@ -107,6 +111,7 @@ export interface SessionSummary {
   progress: number;
   offset_ms: number;
   error_message: string | null;
+  warning_message?: string | null;
   segment_count?: number;
   speaker_count?: number;
 }
@@ -141,16 +146,44 @@ export interface AppSettings {
   onboarding_completed?: boolean;
 }
 
+export interface DiagnosticCheck {
+  id: string;
+  category: string;
+  title: string;
+  status: 'ok' | 'warning' | 'error';
+  summary: string;
+  remediation: string | null;
+}
+
+export interface SystemDiagnosticsReport {
+  generated_at: string;
+  os: string;
+  arch: string;
+  app_version: string;
+  backend_url: string;
+  backend_reachable: boolean;
+  settings_path: string;
+  data_dir: string;
+  backend_dir: string;
+  backend_log_path: string;
+  python_path: string | null;
+  checks: DiagnosticCheck[];
+  recent_logs: string[];
+}
+
 export interface SetupStatus {
   python_ready: boolean;
   python_path: string | null;
   nvidia_gpu: string | null;
+  nvidia_driver?: string | null;
   vram_mb: number | null;
+  free_disk_mb?: number | null;
   uv_available: boolean;
   onboarding_completed: boolean;
   hf_token_present: boolean;
   local_speaker_name: string;
   os: string;
+  preflight_issues?: DiagnosticCheck[];
 }
 
 export interface SetupProgressEvent {
@@ -169,4 +202,5 @@ export interface JobProgressEvent {
   progress: number;
   message: string;
   log?: string;
+  warning?: string;
 }

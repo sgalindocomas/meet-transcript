@@ -2,13 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-const MAX_LOG_LINES: usize = 200;
+const MAX_LOG_LINES: usize = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -31,10 +33,122 @@ fn generate_api_token() -> String {
     out
 }
 
+pub fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+pub fn run_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Tiempo de espera agotado ({}s)", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
+/// Injects Conda / virtualenv / PyTorch native library folders into PATH so DLLs load reliably on Windows & Linux.
+pub fn augment_python_env_path(cmd: &mut Command, python_exe: &str) {
+    let py_path = Path::new(python_exe);
+    let Some(py_dir) = py_path.parent() else {
+        return;
+    };
+    if py_dir.as_os_str().is_empty() {
+        return;
+    }
+
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let env_root = if py_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("Scripts"))
+            .unwrap_or(false)
+        {
+            py_dir.parent().unwrap_or(py_dir)
+        } else {
+            py_dir
+        };
+
+        extra_dirs.push(env_root.to_path_buf());
+        extra_dirs.push(env_root.join("Scripts"));
+        extra_dirs.push(env_root.join("Library").join("bin"));
+        extra_dirs.push(env_root.join("Library").join("usr").join("bin"));
+        extra_dirs.push(env_root.join("Library").join("mingw-w64").join("bin"));
+        extra_dirs.push(env_root.join("bin"));
+        extra_dirs.push(
+            env_root
+                .join("Lib")
+                .join("site-packages")
+                .join("torch")
+                .join("lib"),
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        extra_dirs.push(py_dir.to_path_buf());
+    }
+
+    extra_dirs.push(app_data_dir().join("bin"));
+
+    let existing_extra: Vec<PathBuf> = extra_dirs.into_iter().filter(|d| d.is_dir()).collect();
+    if existing_extra.is_empty() {
+        return;
+    }
+
+    let mut combined: Vec<PathBuf> = existing_extra;
+    if let Some(current_path) = std::env::var_os("PATH") {
+        combined.extend(std::env::split_paths(&current_path));
+    }
+    if let Ok(joined) = std::env::join_paths(combined) {
+        cmd.env("PATH", joined);
+    }
+}
+
+pub fn verify_python_environment_fast(python_exe: &str) -> bool {
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; mods=('fastapi','uvicorn','whisperx','torch'); sys.exit(0 if all(importlib.util.find_spec(m) for m in mods) else 1)",
+    ]);
+    augment_python_env_path(&mut cmd, python_exe);
+    apply_no_window(&mut cmd);
+    run_output_with_timeout(&mut cmd, Duration::from_secs(6))
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 pub struct BackendState {
     child: Mutex<Option<Child>>,
     logs: Arc<Mutex<VecDeque<String>>>,
-    pub port: u16,
+    pub default_port: u16,
+    active_port: AtomicU16,
     pub api_token: String,
 }
 
@@ -43,13 +157,18 @@ impl BackendState {
         Self {
             child: Mutex::new(None),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
-            port,
+            default_port: port,
+            active_port: AtomicU16::new(port),
             api_token: generate_api_token(),
         }
     }
 
+    pub fn current_port(&self) -> u16 {
+        self.active_port.load(Ordering::Relaxed)
+    }
+
     pub fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://127.0.0.1:{}", self.current_port())
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
@@ -63,6 +182,10 @@ impl BackendState {
         if let Ok(mut g) = self.logs.lock() {
             g.clear();
         }
+    }
+
+    pub fn append_log(&self, line: String) {
+        Self::append_log_to(&self.logs, line);
     }
 
     fn append_log_to(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
@@ -83,12 +206,13 @@ impl BackendState {
 
         if should_request_graceful {
             use std::net::{SocketAddr, TcpStream};
-            let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+            let port = self.current_port();
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
             if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                 let req = format!(
                     "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-API-Token: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    self.port, self.api_token
+                    port, self.api_token
                 );
                 let _ = stream.write_all(req.as_bytes());
                 let _ = stream.flush();
@@ -110,11 +234,18 @@ impl BackendState {
     }
 }
 
-pub fn backend_log_file_path() -> PathBuf {
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| home_dir().join(".local").join("share"))
         .join("meet-transcript")
-        .join("backend.log")
+}
+
+pub fn backend_log_file_path() -> PathBuf {
+    app_data_dir().join("backend.log")
 }
 
 fn spawn_log_reader<R: std::io::Read + Send + 'static>(
@@ -144,10 +275,6 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(std::env::temp_dir)
-}
-
 pub fn settings_file_path() -> PathBuf {
     if cfg!(target_os = "linux") {
         home_dir()
@@ -163,10 +290,7 @@ pub fn settings_file_path() -> PathBuf {
 }
 
 pub fn managed_venv_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| home_dir().join(".local").join("share"))
-        .join("meet-transcript")
-        .join("venv")
+    app_data_dir().join("venv")
 }
 
 pub fn managed_venv_python() -> PathBuf {
@@ -178,7 +302,7 @@ pub fn managed_venv_python() -> PathBuf {
     }
 }
 
-fn python_candidates() -> Vec<PathBuf> {
+pub fn python_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let home = home_dir();
 
@@ -187,6 +311,9 @@ fn python_candidates() -> Vec<PathBuf> {
             candidates.push(PathBuf::from(explicit.trim()));
         }
     }
+
+    // Prioritize our isolated managed uv environment
+    candidates.push(managed_venv_python());
 
     if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
         let prefix = PathBuf::from(conda_prefix.trim());
@@ -199,13 +326,6 @@ fn python_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app_data) = dirs::data_local_dir() {
-            candidates.push(
-                local_app_data
-                    .join("meet-transcript")
-                    .join("venv")
-                    .join("Scripts")
-                    .join("python.exe"),
-            );
             for distro in ["miniconda3", "anaconda3", "miniforge3", "mambaforge"] {
                 candidates.push(
                     local_app_data
@@ -243,37 +363,47 @@ fn python_candidates() -> Vec<PathBuf> {
                     .join("python"),
             );
         }
-        if let Some(local_data) = dirs::data_local_dir() {
-            candidates.push(
-                local_data
-                    .join("meet-transcript")
-                    .join("venv")
-                    .join("bin")
-                    .join("python"),
-            );
-        }
     }
 
     candidates
 }
 
 pub fn resolve_python_executable() -> String {
+    let mut ordered: Vec<PathBuf> = Vec::new();
+
     let settings_path = settings_file_path();
     if let Ok(content) = std::fs::read_to_string(&settings_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             if let Some(py) = val.get("conda_python").and_then(|v| v.as_str()) {
-                let p = PathBuf::from(py);
-                if !py.trim().is_empty() && p.exists() {
-                    return py.to_string();
+                let trimmed = py.trim();
+                if !trimmed.is_empty() {
+                    ordered.push(PathBuf::from(trimmed));
                 }
             }
         }
     }
 
-    for candidate in python_candidates() {
-        if candidate.exists() {
-            return candidate.to_string_lossy().to_string();
+    for cand in python_candidates() {
+        if !ordered.contains(&cand) {
+            ordered.push(cand);
         }
+    }
+
+    let existing: Vec<String> = ordered
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    // Prefer an interpreter that actually has fastapi, uvicorn, whisperx, and torch installed
+    for exe in &existing {
+        if verify_python_environment_fast(exe) {
+            return exe.clone();
+        }
+    }
+
+    if let Some(first_existing) = existing.into_iter().next() {
+        return first_existing;
     }
 
     if cfg!(target_os = "windows") {
@@ -284,37 +414,55 @@ pub fn resolve_python_executable() -> String {
 }
 
 pub fn resolve_backend_dir(app: &AppHandle) -> PathBuf {
-    // 1. Check workspace / dev path relative to cwd
-    if let Ok(cwd) = std::env::current_dir() {
-        let direct = cwd.join("python-backend");
-        if direct.join("app.py").exists() {
-            return direct;
-        }
-        if let Some(parent) = cwd.parent() {
-            let up = parent.join("python-backend");
-            if up.join("app.py").exists() {
-                return up;
+    let check_workspace = || -> Option<PathBuf> {
+        if let Ok(cwd) = std::env::current_dir() {
+            let direct = cwd.join("python-backend");
+            if direct.join("app.py").exists() {
+                return Some(direct);
+            }
+            if let Some(parent) = cwd.parent() {
+                let up = parent.join("python-backend");
+                if up.join("app.py").exists() {
+                    return Some(up);
+                }
             }
         }
-    }
-    // 2. Check Tauri bundled resource directory (NSIS / MSI / RPM / installed package)
-    if let Ok(res_dir) = app.path().resource_dir() {
-        for sub in ["python-backend", "_up_/python-backend"] {
-            let candidate = res_dir.join(sub);
-            if candidate.join("app.py").exists() {
-                return candidate;
+        None
+    };
+
+    let check_bundled = || -> Option<PathBuf> {
+        if let Ok(res_dir) = app.path().resource_dir() {
+            for sub in ["python-backend", "_up_/python-backend"] {
+                let candidate = res_dir.join(sub);
+                if candidate.join("app.py").exists() {
+                    return Some(candidate);
+                }
+            }
+            if res_dir.join("app.py").exists() {
+                return Some(res_dir);
             }
         }
-    }
-    // 3. Check next to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("python-backend");
-            if bundled.join("app.py").exists() {
-                return bundled;
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for sub in ["python-backend", "resources/python-backend"] {
+                    let bundled = dir.join(sub);
+                    if bundled.join("app.py").exists() {
+                        return bundled.into();
+                    }
+                }
             }
         }
+        None
+    };
+
+    if cfg!(debug_assertions) {
+        if let Some(dev) = check_workspace().or_else(check_bundled) {
+            return dev;
+        }
+    } else if let Some(prod) = check_bundled().or_else(check_workspace) {
+        return prod;
     }
+
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -333,9 +481,54 @@ fn format_log_tail(logs: &[String], max_lines: usize) -> String {
     logs[start..].join("\n")
 }
 
-pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Result<BackendInfo, String> {
-    let url = state.base_url();
-    let health_url = format!("{}/health", url);
+/// Checks if a Meet Transcript backend instance is responding on `port`.
+/// Returns `Ok(true)` if it is our service, `Ok(false)` if another unrelated service answered, or `Err` if unreachable.
+pub async fn probe_meet_transcript_health(client: &reqwest::Client, port: u16) -> Result<bool, ()> {
+    let url = format!("http://127.0.0.1:{}/health", port);
+    let resp = client.get(&url).send().await.map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+    let val: serde_json::Value = resp.json().await.map_err(|_| ())?;
+    let is_ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let service = val.get("service").and_then(|v| v.as_str()).unwrap_or("");
+    // Accept either explicit "meet-transcript" service tag or legacy signature (ok + watcher_active + gpu)
+    let looks_like_ours = service == "meet-transcript"
+        || (is_ok && val.get("watcher_active").is_some() && val.get("gpu").is_some());
+    Ok(is_ok && looks_like_ours)
+}
+
+fn select_available_local_port(preferred: u16) -> Result<(u16, Option<String>), String> {
+    match TcpListener::bind(("127.0.0.1", preferred)) {
+        Ok(listener) => {
+            drop(listener);
+            Ok((preferred, None))
+        }
+        Err(pref_err) => {
+            let fallback = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
+                format!(
+                    "No se pudo abrir ningún puerto local en 127.0.0.1 (puerto {} falló con '{}'; puerto dinámico falló con '{}'). Revisa tu cortafuegos o antivirus.",
+                    preferred, pref_err, e
+                )
+            })?;
+            let assigned = fallback
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .port();
+            drop(fallback);
+            let note = format!(
+                "Aviso: el puerto local {} no estaba disponible ({}); usando puerto alternativo {}",
+                preferred, pref_err, assigned
+            );
+            Ok((assigned, Some(note)))
+        }
+    }
+}
+
+pub async fn ensure_backend_running(
+    app: &AppHandle,
+    state: &BackendState,
+) -> Result<BackendInfo, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(1200))
@@ -344,28 +537,41 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
 
     emit_backend_status(app, "Comprobando si el servidor Python ya está activo...");
 
-    // If already running (externally or previously started), reuse it
-    if let Ok(resp) = client.get(&health_url).send().await {
-        if resp.status().is_success() {
-            let managed = state.child.lock().map(|g| g.is_some()).unwrap_or(false);
-            return Ok(BackendInfo {
-                url,
-                port: state.port,
-                managed,
-                api_token: if managed {
-                    Some(state.api_token.clone())
-                } else {
-                    None
-                },
-            });
+    let current_port = state.current_port();
+    let is_managed_alive = {
+        let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+        if let Some(ref mut child) = *guard {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None;
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            }
+        } else {
+            false
         }
+    };
+
+    if let Ok(true) = probe_meet_transcript_health(&client, current_port).await {
+        return Ok(BackendInfo {
+            url: format!("http://127.0.0.1:{}", current_port),
+            port: current_port,
+            managed: is_managed_alive,
+            api_token: if is_managed_alive {
+                Some(state.api_token.clone())
+            } else {
+                None
+            },
+        });
     }
 
     let python = resolve_python_executable();
     let backend_dir = resolve_backend_dir(app);
     if !backend_dir.join("app.py").exists() {
         return Err(format!(
-            "No se encontró python-backend/app.py en {}",
+            "No se encontró python-backend/app.py en {}.\nLa instalación de la aplicación parece incompleta; reinstala el paquete oficial.",
             backend_dir.display()
         ));
     }
@@ -383,9 +589,8 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
             .ok(),
     ));
 
-    {
+    let chosen_port = {
         let mut guard = state.child.lock().map_err(|e| e.to_string())?;
-        // Clean up any dead child from a previous failed attempt
         if let Some(ref mut existing) = *guard {
             if let Ok(Some(_)) = existing.try_wait() {
                 *guard = None;
@@ -394,43 +599,50 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
 
         if guard.is_none() {
             state.clear_logs();
+            let (port_to_use, port_note) = select_available_local_port(state.default_port)?;
+            state.active_port.store(port_to_use, Ordering::Relaxed);
+
+            if let Some(note) = port_note {
+                state.append_log(note.clone());
+                let _ = app.emit("backend://log", note);
+            }
+
             let start_msg = format!(
-                "Lanzando backend: {} -m uvicorn app:app (dir: {})",
+                "Lanzando backend: {} -m uvicorn app:app --port {} (dir: {})",
                 python,
+                port_to_use,
                 backend_dir.display()
             );
             emit_backend_status(app, "Iniciando servidor local Python (uvicorn)...");
-            BackendState::append_log_to(&state.logs, start_msg.clone());
+            state.append_log(start_msg.clone());
             let _ = app.emit("backend://log", start_msg);
 
             let mut cmd = Command::new(&python);
             cmd.args([
                 "-u",
+                "-B",
                 "-m",
                 "uvicorn",
                 "app:app",
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &state.port.to_string(),
+                &port_to_use.to_string(),
             ])
             .current_dir(&backend_dir)
             .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .env("MEET_TRANSCRIPT_API_TOKEN", &state.api_token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
+            augment_python_env_path(&mut cmd, &python);
+            apply_no_window(&mut cmd);
 
             let mut child = cmd.spawn().map_err(|e| {
                 format!(
-                    "Error iniciando Python ({}) en {}: {}",
+                    "No se pudo ejecutar el intérprete Python ({}) en {}:\n{}\n\nAbre el Asistente de instalación para instalar o reparar el motor WhisperX.",
                     python,
                     backend_dir.display(),
                     e
@@ -457,8 +669,14 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
             }
 
             *guard = Some(child);
+            port_to_use
+        } else {
+            state.current_port()
         }
-    }
+    };
+
+    let url = format!("http://127.0.0.1:{}", chosen_port);
+    let health_url = format!("{}/health", url);
 
     // Wait up to 45s (180 * 250ms) because first-run PyTorch/CUDA DLL loading on Windows can be slow
     for attempt in 0..180 {
@@ -476,7 +694,7 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
             if resp.status().is_success() {
                 return Ok(BackendInfo {
                     url,
-                    port: state.port,
+                    port: chosen_port,
                     managed: true,
                     api_token: Some(state.api_token.clone()),
                 });
@@ -506,12 +724,13 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
         };
 
         if let Some(status) = exit_status {
-            // Give log reader threads a moment to flush remaining stderr lines
             tokio::time::sleep(Duration::from_millis(150)).await;
             let tail = format_log_tail(&state.recent_logs(), 25);
+            let hint = diagnose_backend_crash(&tail);
             return Err(format!(
-                "El proceso Python terminó inesperadamente ({}).\nIntérprete: {}\nCarpeta: {}\nLog: {}\n\nÚltima salida:\n{}",
+                "El proceso Python terminó inesperadamente ({}).{}\nIntérprete: {}\nCarpeta: {}\nLog: {}\n\nÚltima salida:\n{}",
                 status,
+                hint,
                 python,
                 backend_dir.display(),
                 log_path.display(),
@@ -531,6 +750,24 @@ pub async fn ensure_backend_running(app: &AppHandle, state: &BackendState) -> Re
     ))
 }
 
+fn diagnose_backend_crash(log_tail: &str) -> String {
+    let lower = log_tail.to_lowercase();
+    if lower.contains("winerror 126")
+        || lower.contains("vcruntime140")
+        || lower.contains("msvcp140")
+        || lower.contains("dll load failed")
+    {
+        return "\n\nCausa probable: Falta Microsoft Visual C++ Redistributable (x64) o una librería DLL en Windows.\nSolución: Instala https://aka.ms/vs/17/release/vc_redist.x64.exe y reinicia la app.".to_string();
+    }
+    if lower.contains("no module named") || lower.contains("modulenotfounderror") {
+        return "\n\nCausa probable: El entorno Python seleccionado no tiene instalados todos los paquetes requeridos (FastAPI / Uvicorn / WhisperX).\nSolución: Pulsa 'Abrir asistente de instalación' para instalar o reparar el entorno aislado.".to_string();
+    }
+    if lower.contains("winerror 10013") || lower.contains("address already in use") || lower.contains("errno 98") {
+        return "\n\nCausa probable: Puerto local bloqueado por el sistema o cortafuegos.".to_string();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,8 +779,18 @@ mod tests {
     }
 
     #[test]
-    fn python_candidates_include_whisperx() {
+    fn python_candidates_include_managed_venv_and_whisperx() {
         let list = python_candidates();
+        assert!(list.iter().any(|p| p.to_string_lossy().contains("venv")));
         assert!(list.iter().any(|p| p.to_string_lossy().contains("whisperx")));
+    }
+
+    #[test]
+    fn port_selector_finds_ephemeral_when_needed() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let occupied = listener.local_addr().unwrap().port();
+        let (chosen, note) = select_available_local_port(occupied).expect("fallback port");
+        assert_ne!(chosen, occupied);
+        assert!(note.is_some());
     }
 }

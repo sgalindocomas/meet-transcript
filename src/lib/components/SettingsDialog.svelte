@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
-  import { AlertTriangle, Cpu, Folder, Save, X } from '@lucide/svelte';
+  import { Activity, AlertTriangle, Cpu, Folder, Save, X } from '@lucide/svelte';
   import { backendApi } from '../api';
   import type { AppSettings, GpuStats } from '../types';
 
@@ -10,10 +10,11 @@
     onClose: () => void;
     onSaved: (updated: AppSettings) => void;
     onOpenOnboarding?: () => void;
+    onOpenDiagnostics?: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
-  let { settings, openModal, onClose, onSaved, onOpenOnboarding, onNotify }: Props = $props();
+  let { settings, openModal, onClose, onSaved, onOpenOnboarding, onOpenDiagnostics, onNotify }: Props = $props();
 
   let dialogEl: HTMLDialogElement | null = $state(null);
   let firstInputEl: HTMLInputElement | null = $state(null);
@@ -320,8 +321,8 @@
       </div>
     </div>
 
-    <div class="flex items-center justify-between gap-2 border-t border-slate-800 px-6 py-4">
-      <div>
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-6 py-4">
+      <div class="flex flex-wrap items-center gap-2">
         {#if onOpenOnboarding}
           <button
             type="button"
@@ -332,6 +333,19 @@
             class="rounded-xl border border-slate-700 bg-slate-800/70 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700"
           >
             Abrir asistente inicial
+          </button>
+        {/if}
+        {#if onOpenDiagnostics}
+          <button
+            type="button"
+            onclick={() => {
+              onClose();
+              onOpenDiagnostics?.();
+            }}
+            class="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/70 px-3 py-2 text-xs text-sky-300 hover:bg-slate-700"
+          >
+            <Activity class="h-3.5 w-3.5" />
+            Diagnóstico del sistema
           </button>
         {/if}
       </div>

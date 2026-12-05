@@ -20,7 +20,7 @@ from config import AppSettings, load_settings, resolve_hf_token, save_settings
 from db import TranscriptDB
 from exporter import export_to_directory, render_transcript
 from gpu import GpuMonitor
-from hardware import ensure_ffmpeg_in_path
+from hardware import configure_native_runtime_paths, ensure_ffmpeg_in_path
 from pipeline import TranscriptionJob, WhisperXWorker
 from watcher import FolderWatcher
 
@@ -117,6 +117,7 @@ async def _gpu_telemetry_loop() -> None:
 async def lifespan(_app: FastAPI):
     global main_loop
     main_loop = asyncio.get_running_loop()
+    configure_native_runtime_paths()
     ensure_ffmpeg_in_path()
     settings = load_settings()
     if settings.watch_folder:
@@ -238,6 +239,7 @@ def health() -> Dict[str, Any]:
     settings = load_settings()
     return {
         "ok": True,
+        "service": "meet-transcript",
         "pid": os.getpid(),
         "watcher_active": folder_watcher.active,
         "hf_token_configured": bool(resolve_hf_token(settings)),

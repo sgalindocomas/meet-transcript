@@ -29,11 +29,19 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["rpm"],
-    "resources": [
-      "../python-backend/*.py",
-      "../python-backend/requirements.txt"
-    ],
+    "targets": ["deb", "rpm", "appimage", "nsis", "msi"],
+    "resources": {
+      "../python-backend/*.py": "python-backend/",
+      "../python-backend/requirements.txt": "python-backend/requirements.txt"
+    },
+    "linux": {
+      "deb": {
+        "depends": ["pulseaudio-utils", "tar", "ca-certificates"]
+      },
+      "rpm": {
+        "depends": ["pulseaudio-utils", "tar", "ca-certificates"]
+      }
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

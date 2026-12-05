@@ -4,7 +4,7 @@ mod setup;
 
 use audio::{AudioDevicesResponse, AudioManager, RecordingResult};
 use backend::{ensure_backend_running, BackendInfo, BackendState};
-use setup::SetupStatus;
+use setup::{SetupStatus, SystemDiagnosticsReport};
 use std::sync::Arc;
 use tauri::{AppHandle, RunEvent, State};
 
@@ -13,7 +13,15 @@ async fn get_setup_status(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
 ) -> Result<SetupStatus, String> {
-    setup::get_setup_status(&app, state.port).await
+    setup::get_setup_status(&app, state.current_port()).await
+}
+
+#[tauri::command]
+async fn run_system_diagnostics(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<SystemDiagnosticsReport, String> {
+    setup::run_system_diagnostics(&app, &state).await
 }
 
 #[tauri::command]
@@ -112,6 +120,7 @@ pub fn run() {
         .manage(audio_mgr)
         .invoke_handler(tauri::generate_handler![
             get_setup_status,
+            run_system_diagnostics,
             install_python_backend,
             save_onboarding_prefs,
             get_backend_info,
