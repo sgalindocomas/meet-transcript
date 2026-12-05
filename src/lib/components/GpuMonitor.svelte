@@ -29,7 +29,11 @@
       <Cpu class="h-3.5 w-3.5 text-sky-400" />
       <span>Hardware</span>
     </div>
-    {#if gpu?.available}
+    {#if gpu?.available && gpu.cuda_available === false}
+      <span class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+        Sin CUDA (CPU)
+      </span>
+    {:else if gpu?.available}
       <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
         {gpu.nvml_available === false ? 'CUDA' : `${gpu.gpu_util_pct}% GPU`}
       </span>
@@ -71,6 +75,13 @@
             <Zap class="h-3 w-3 text-sky-400" />
             {gpu.power_w}W / {gpu.power_limit_w}W
           </span>
+        </div>
+      {/if}
+
+      {#if gpu.cuda_available === false}
+        <div class="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-[11px] leading-snug text-amber-200">
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>Gráfica detectada, pero PyTorch usa CPU (falta CUDA).</span>
         </div>
       {/if}
     </div>

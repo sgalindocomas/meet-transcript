@@ -95,6 +95,7 @@ def configure_native_runtime_paths() -> List[str]:
             env_root / "Library" / "usr" / "bin",
             env_root / "Scripts",
             env_root / "bin",
+            Path(r"C:\Program Files\NVIDIA Corporation\NVSMI"),
         ):
             if conda_sub.is_dir():
                 candidate_bins.append(conda_sub)
@@ -336,6 +337,8 @@ def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
         info: Dict[str, Any] = {
             "torch_installed": False,
             "cuda_available": False,
+            "torch_cuda_version": None,
+            "cuda_error": None,
             "device_name": "",
             "vram_total_mb": 0,
             "compute_capability": None,
@@ -345,14 +348,21 @@ def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
             import torch
 
             info["torch_installed"] = True
+            info["torch_cuda_version"] = getattr(torch.version, "cuda", None)
             info["rocm"] = bool(getattr(torch.version, "hip", None))
             if torch.cuda.is_available():
-                info["cuda_available"] = True
                 info["device_name"] = torch.cuda.get_device_name(0)
                 props = torch.cuda.get_device_properties(0)
                 info["vram_total_mb"] = round(props.total_memory / (1024 * 1024))
                 cap = torch.cuda.get_device_capability(0)
                 info["compute_capability"] = f"{cap[0]}.{cap[1]}"
+                try:
+                    _probe_tensor = torch.zeros(1, device="cuda")
+                    _ = (_probe_tensor + 1).item()
+                    info["cuda_available"] = True
+                except Exception as kernel_exc:
+                    info["cuda_available"] = False
+                    info["cuda_error"] = str(kernel_exc)
         except Exception:
             pass
 
@@ -382,6 +392,7 @@ def compute_recommended_profile(
                 sm_major = 8
 
         supports_fp16 = sm_major >= 7
+        is_blackwell_or_newer = sm_major >= 10
         if vram_gb >= 10.0 and supports_fp16:
             return {
                 "device": "cuda",
@@ -401,7 +412,8 @@ def compute_recommended_profile(
                 "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> large-v3-turbo en float16 (batch 8)",
             }
         if vram_gb >= 4.0:
-            ct = "int8_float16" if supports_fp16 else "int8"
+            # Avoid int8 / int8_float16 on Blackwell (sm_100/sm_120) where older CTranslate2 cublas paths may reject int8
+            ct = "float16" if is_blackwell_or_newer else ("int8_float16" if supports_fp16 else "int8")
             return {
                 "device": "cuda",
                 "model": "medium",
@@ -410,13 +422,14 @@ def compute_recommended_profile(
                 "cpu_threads": cpu_threads,
                 "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> medium en {ct} (batch 4)",
             }
+        small_ct = "float16" if is_blackwell_or_newer else "int8"
         return {
             "device": "cuda",
             "model": "small",
-            "compute_type": "int8",
+            "compute_type": small_ct,
             "batch_size": 2,
             "cpu_threads": cpu_threads,
-            "reason": f"GPU CUDA limitada ({vram_gb:.1f} GB VRAM) -> small en int8 (batch 2)",
+            "reason": f"GPU CUDA limitada ({vram_gb:.1f} GB VRAM) -> small en {small_ct} (batch 2)",
         }
 
     # CPU-only fallback

@@ -96,10 +96,18 @@ class GpuMonitor:
                 )
                 warning = build_no_gpu_warning(backend, total_mb, ffmpeg_available)
                 if torch_info["torch_installed"] and not torch_info["cuda_available"]:
-                    warning = (
-                        "GPU NVIDIA detectada en el sistema, pero PyTorch no tiene soporte CUDA activo. "
-                        "La transcripción irá lenta en CPU hasta instalar PyTorch con CUDA."
-                    )
+                    cuda_err = str(torch_info.get("cuda_error") or "").lower()
+                    if "no kernel image" in cuda_err or "not compatible" in cuda_err:
+                        warning = (
+                            f"GPU {name} detectada, pero la versión actual de PyTorch no incluye kernels para su arquitectura "
+                            f"(sm_{compute_cap.replace('.', '') if compute_cap else 'nueva'}). "
+                            "Se usará CPU temporalmente; pulsa 'Activar CUDA' para actualizar PyTorch a CUDA 12.8+."
+                        )
+                    else:
+                        warning = (
+                            f"GPU {name} detectada en el sistema, pero PyTorch está instalado sin soporte CUDA activo. "
+                            "La transcripción se ejecutará lenta en CPU hasta pulsar 'Activar CUDA'."
+                        )
 
                 return {
                     "available": True,

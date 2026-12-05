@@ -251,6 +251,9 @@
               Eliminar token guardado al guardar
             </label>
           {/if}
+          <p class="mt-1 text-[10px] text-slate-400">
+            Requiere aceptar acceso en <code>pyannote/speaker-diarization-community-1</code> (y permiso <em>Read / gated repos</em>).
+          </p>
         </div>
         <div>
           <label for="cfg-python" class="mb-1 block font-medium text-slate-300">

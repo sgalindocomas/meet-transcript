@@ -64,12 +64,14 @@
     visiblePreflightIssues.some((chk) => chk.id === 'os_runtime' && chk.status === 'error'),
   );
 
+  const needsCudaRepair = $derived(Boolean(status.nvidia_gpu) && status.cuda_ready === false);
+
   $effect(() => {
     if (open) {
       pythonInstalled = status.python_ready;
       localSpeakerName = status.local_speaker_name || 'Local';
       installError = null;
-      if (!status.python_ready) {
+      if (!status.python_ready || (Boolean(status.nvidia_gpu) && status.cuda_ready === false)) {
         step = 1;
       } else if (!status.hf_token_present) {
         step = 2;
@@ -318,17 +320,43 @@
               </ol>
             </div>
 
-            {#if pythonInstalled}
-              <div class="flex items-center gap-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-emerald-200">
-                <CheckCircle2 class="h-5 w-5 shrink-0 text-emerald-400" />
-                <div>
-                  <div class="font-semibold">Motor WhisperX listo para usar</div>
-                  {#if status.python_path}
-                    <div class="mt-0.5 font-mono text-[11px] break-all text-emerald-300/80">{status.python_path}</div>
-                  {/if}
+            {#if pythonInstalled && !installing && !installError && !needsCudaRepair}
+              <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-emerald-200">
+                <div class="flex items-center gap-2.5">
+                  <CheckCircle2 class="h-5 w-5 shrink-0 text-emerald-400" />
+                  <div>
+                    <div class="font-semibold">
+                      Motor WhisperX listo para usar{status.nvidia_gpu ? ' (aceleración CUDA activa)' : ''}
+                    </div>
+                    {#if status.python_path}
+                      <div class="mt-0.5 font-mono text-[11px] break-all text-emerald-300/80">{status.python_path}</div>
+                    {/if}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  disabled={hasBlockingOsIssue}
+                  onclick={startInstall}
+                  class="rounded-lg border border-emerald-400/35 bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-900/60 disabled:opacity-50"
+                >
+                  Reinstalar / Reparar entorno
+                </button>
               </div>
             {:else}
+              {#if pythonInstalled && needsCudaRepair && !installing}
+                <div class="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-amber-200">
+                  <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div>
+                    <div class="font-semibold">
+                      PyTorch actual sin aceleración CUDA compatible para {status.nvidia_gpu}
+                    </div>
+                    <p class="mt-0.5 text-[11px] leading-relaxed text-amber-200/90">
+                      Se detectó un entorno Python en modo CPU o con una versión de CUDA anterior a la arquitectura de tu gráfica. Pulsa <strong>Reparar e instalar soporte CUDA</strong> para actualizar automáticamente los paquetes de PyTorch adecuados.
+                    </p>
+                  </div>
+                </div>
+              {/if}
+
               {#if progressEvent}
                 <div class="space-y-2 rounded-xl border border-sky-500/30 bg-slate-950/80 p-4">
                   <div class="flex items-center justify-between">
@@ -428,9 +456,10 @@
                   <strong>1.</strong> Inicia sesión (o regístrate gratis) en <code class="text-sky-300">https://huggingface.co</code>.
                 </li>
                 <li class="space-y-1.5">
-                  <div><strong>2.</strong> Abre estos dos modelos y pulsa <strong>"Agree and access repository"</strong> para aceptar sus condiciones de uso:</div>
+                  <div><strong>2.</strong> Abre estos modelos y pulsa <strong>"Agree and access repository"</strong> para aceptar sus condiciones gratuitas:</div>
                   <div class="flex flex-wrap gap-2 pl-3">
                     {#each [
+                      'https://huggingface.co/pyannote/speaker-diarization-community-1',
                       'https://huggingface.co/pyannote/speaker-diarization-3.1',
                       'https://huggingface.co/pyannote/segmentation-3.0',
                     ] as modelUrl}
@@ -450,21 +479,26 @@
                     {/each}
                   </div>
                 </li>
-                <li class="flex flex-wrap items-center gap-2">
-                  <span><strong>3.</strong> Crea un token tipo <strong>Read</strong> en:</span>
-                  <button
-                    type="button"
-                    onclick={() => copyLink('https://huggingface.co/settings/tokens')}
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[10px] text-sky-300 hover:border-sky-500"
-                  >
-                    {#if copiedUrl === 'https://huggingface.co/settings/tokens'}
-                      <Check class="h-3 w-3 text-emerald-400" />
-                      <span>URL copiada</span>
-                    {:else}
-                      <Copy class="h-3 w-3" />
-                      <span>huggingface.co/settings/tokens</span>
-                    {/if}
-                  </button>
+                <li class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span><strong>3.</strong> Crea un token tipo <strong>Read</strong> en:</span>
+                    <button
+                      type="button"
+                      onclick={() => copyLink('https://huggingface.co/settings/tokens')}
+                      class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-[10px] text-sky-300 hover:border-sky-500"
+                    >
+                      {#if copiedUrl === 'https://huggingface.co/settings/tokens'}
+                        <Check class="h-3 w-3 text-emerald-400" />
+                        <span>URL copiada</span>
+                      {:else}
+                        <Copy class="h-3 w-3" />
+                        <span>huggingface.co/settings/tokens</span>
+                      {/if}
+                    </button>
+                  </div>
+                  <p class="pl-3 text-[10px] text-slate-400">
+                    Si eliges tipo <em>Fine-grained</em> en vez de <em>Read</em>, activa la casilla <code>Read access to contents of all public gated repos you can access</code>.
+                  </p>
                 </li>
               </ol>
             </div>
@@ -574,7 +608,17 @@
 
         <div class="flex items-center gap-2.5">
           {#if step === 1}
-            {#if !pythonInstalled}
+            {#if !pythonInstalled || needsCudaRepair || installing}
+              {#if pythonInstalled && !installing}
+                <button
+                  type="button"
+                  onclick={() => (step = 2)}
+                  class="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Continuar en CPU
+                  <ArrowRight class="h-3.5 w-3.5" />
+                </button>
+              {/if}
               <button
                 type="button"
                 disabled={installing || hasBlockingOsIssue}
@@ -586,7 +630,11 @@
                   Instalando motor WhisperX...
                 {:else}
                   <Download class="h-3.5 w-3.5" />
-                  {installError ? 'Reintentar instalación' : 'Instalar motor WhisperX'}
+                  {installError
+                    ? 'Reintentar instalación'
+                    : needsCudaRepair && pythonInstalled
+                      ? 'Reparar e instalar soporte CUDA'
+                      : 'Instalar motor WhisperX'}
                 {/if}
               </button>
             {:else}

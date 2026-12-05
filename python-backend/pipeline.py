@@ -65,8 +65,10 @@ def format_diarization_warning(exc: BaseException) -> str:
     ):
         return (
             "No se pudo realizar la separación de hablantes (PyAnnote / Hugging Face): "
-            "el token es inválido o falta aceptar las condiciones de uso en "
-            "huggingface.co/pyannote/speaker-diarization-3.1 y huggingface.co/pyannote/segmentation-3.0. "
+            "el token no tiene permiso o falta aceptar las condiciones en "
+            "huggingface.co/pyannote/speaker-diarization-community-1 "
+            "(o huggingface.co/pyannote/speaker-diarization-3.1 y huggingface.co/pyannote/segmentation-3.0). "
+            "Si creaste un token 'Fine-grained', marca la casilla 'Read access to contents of all public gated repos you can access' (o usa un token tipo 'Read'). "
             f"Se ha conservado la transcripción sin diarización. ({raw})"
         )
 
@@ -91,6 +93,20 @@ def format_pipeline_error(exc: BaseException) -> str:
         return (
             "Memoria de GPU (VRAM) insuficiente para cargar o ejecutar el modelo seleccionado. "
             "Ve a Ajustes y elige un modelo más ligero ('medium' o 'small') o reduce 'Batch size'.\n"
+            f"Detalle técnico: {raw}"
+        )
+
+    if "no kernel image is available" in lower or ("cuda capability" in lower and "not compatible" in lower):
+        return (
+            "Tu GPU NVIDIA (p. ej. RTX serie 50 / Blackwell) requiere una versión de PyTorch compilada con CUDA 12.8 o superior. "
+            "Abre Ajustes -> Abrir asistente inicial y pulsa 'Reparar e instalar soporte CUDA'.\n"
+            f"Detalle técnico: {raw}"
+        )
+
+    if "cublas_status_not_supported" in lower:
+        return (
+            "El modo de precisión seleccionado (ej. int8) no está soportado por cuBLAS en esta arquitectura de GPU. "
+            "Ve a Ajustes y cambia 'Precisión (Compute Type)' a 'float16' o 'auto'.\n"
             f"Detalle técnico: {raw}"
         )
 
@@ -162,6 +178,30 @@ def build_single_track_segments(
     return segments_out
 
 
+def _instantiate_diarizer(
+    diarization_cls: Any,
+    hf_token: str,
+    device: str,
+    model_name: Optional[str] = None,
+) -> Any:
+    kwargs: Dict[str, Any] = {"device": device}
+    try:
+        params = inspect.signature(diarization_cls).parameters
+        if "token" in params:
+            kwargs["token"] = hf_token
+        elif "use_auth_token" in params:
+            kwargs["use_auth_token"] = hf_token
+        else:
+            kwargs["token"] = hf_token
+        if model_name and "model_name" in params:
+            kwargs["model_name"] = model_name
+    except Exception:
+        kwargs["token"] = hf_token
+        if model_name:
+            kwargs["model_name"] = model_name
+    return diarization_cls(**kwargs)
+
+
 def run_diarization_safely(
     *,
     audio_path: str,
@@ -174,10 +214,30 @@ def run_diarization_safely(
     diarization_cls: Any,
     assign_speakers_fn: Any,
 ) -> tuple[Dict[str, Any], Optional[str]]:
-    """Run PyAnnote diarization; if it fails (e.g. invalid HF token), return original aligned segments + warning."""
+    """Run PyAnnote diarization; falls back from community-1 to 3.1 on gated 403, or keeps aligned segments + warning."""
     diarize_model = None
     try:
-        diarize_model = diarization_cls(token=hf_token, device=device)
+        try:
+            diarize_model = _instantiate_diarizer(diarization_cls, hf_token, device)
+        except Exception as primary_exc:
+            low = str(primary_exc).lower()
+            # WhisperX >= 3.8 / pyannote.audio >= 4.0 defaults to pyannote/speaker-diarization-community-1.
+            # If the user previously authorized pyannote/speaker-diarization-3.1 + segmentation-3.0 instead, fall back seamlessly!
+            if "speaker-diarization-community-1" in low and (
+                "403" in low or "gated" in low or "restricted" in low or "authorized" in low
+            ):
+                try:
+                    diarize_model = _instantiate_diarizer(
+                        diarization_cls,
+                        hf_token,
+                        device,
+                        model_name="pyannote/speaker-diarization-3.1",
+                    )
+                except Exception:
+                    raise primary_exc
+            else:
+                raise
+
         if diarize_model is None:
             raise RuntimeError("DiarizationPipeline devolvió None (posible token HF sin acceso a repositorio gated)")
         diarize_segments = diarize_model(
@@ -386,7 +446,21 @@ class WhisperXWorker:
         except Exception:
             pass
 
-        asr_model = whisperx.load_model(resolved_model, **load_kwargs)
+        try:
+            asr_model = whisperx.load_model(resolved_model, **load_kwargs)
+        except Exception as load_exc:
+            err_low = str(load_exc).lower()
+            if device == "cuda" and compute_type != "float16" and (
+                "compute type" in err_low
+                or "compute_type" in err_low
+                or "cublas_status_not_supported" in err_low
+                or "int8" in err_low
+            ):
+                load_kwargs["compute_type"] = "float16"
+                compute_type = "float16"
+                asr_model = whisperx.load_model(resolved_model, **load_kwargs)
+            else:
+                raise
         diarization_warning: Optional[str] = None
 
         is_dual = (

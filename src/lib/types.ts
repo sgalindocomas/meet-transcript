@@ -173,6 +173,7 @@ export interface SystemDiagnosticsReport {
 
 export interface SetupStatus {
   python_ready: boolean;
+  cuda_ready?: boolean;
   python_path: string | null;
   nvidia_gpu: string | null;
   nvidia_driver?: string | null;

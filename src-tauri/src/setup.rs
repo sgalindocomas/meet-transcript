@@ -44,6 +44,7 @@ pub struct SystemDiagnosticsReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub python_ready: bool,
+    pub cuda_ready: bool,
     pub python_path: Option<String>,
     pub nvidia_gpu: Option<String>,
     pub nvidia_driver: Option<String>,
@@ -71,6 +72,164 @@ struct NvidiaGpuProbe {
     name: Option<String>,
     vram_mb: Option<u64>,
     driver_version: Option<String>,
+    compute_cap: Option<String>,
+}
+
+impl NvidiaGpuProbe {
+    fn compute_major(&self) -> Option<u32> {
+        let cap = self.compute_cap.as_deref()?.trim();
+        cap.split('.').next()?.parse::<u32>().ok()
+    }
+
+    fn is_blackwell_or_newer(&self) -> bool {
+        if let Some(maj) = self.compute_major() {
+            return maj >= 10;
+        }
+        if let Some(ref raw_name) = self.name {
+            let lower = raw_name.to_lowercase();
+            return lower.contains("rtx 50")
+                || lower.contains("rtx pro")
+                || lower.contains("blackwell")
+                || lower.contains("gb10")
+                || lower.contains("gb20")
+                || lower.contains("b100")
+                || lower.contains("b200");
+        }
+        false
+    }
+}
+
+/// Returns ordered PyTorch `--torch-backend` candidates tailored to the detected NVIDIA GPU & driver.
+/// Avoids `--torch-backend=auto` pitfalls where:
+/// 1) CUDA 13 drivers (e.g. RTX 5060) resolve `auto` -> `cu130`, which lacks `torch~=2.8.0` required by WhisperX, causing fallback to CPU PyPI wheels.
+/// 2) Windows DCH drivers omit `nvml.dll` from `System32`, causing `auto` to silently fall back to CPU.
+fn select_cuda_backend_candidates(gpu: &NvidiaGpuProbe) -> Vec<&'static str> {
+    if gpu.name.is_none() {
+        return vec!["cpu"];
+    }
+
+    let min_cu12_driver: u32 = if cfg!(target_os = "windows") { 528 } else { 525 };
+    let drv_major = parse_driver_major(gpu.driver_version.as_deref());
+
+    if gpu.is_blackwell_or_newer() {
+        // Blackwell (sm_100 / sm_120, e.g. RTX 5050/5060/5070/5080/5090) requires CUDA >= 12.8.
+        // Prefer cu128 first because it supports sm_120 AND ships PyTorch 2.7/2.8/2.9+ wheels compatible with WhisperX.
+        return vec!["cu128", "cu129", "cu130"];
+    }
+
+    match drv_major {
+        Some(m) if m >= 570 => vec!["cu128", "cu126", "cu129"],
+        Some(m) if m >= min_cu12_driver => vec!["cu126", "cu128", "cu124"],
+        Some(_) => {
+            // Legacy driver (< 525/528): try CUDA 11.8 first, then fall back to CPU so installation still succeeds.
+            vec!["cu118", "cpu"]
+        }
+        None => vec!["cu128", "cu126", "cu129"],
+    }
+}
+
+fn parse_torch_version_py_cuda(contents: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("cuda") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(eq_pos) = rest.find('=') else {
+            continue;
+        };
+        let before_eq = rest[..eq_pos].trim();
+        if !before_eq.is_empty() && !before_eq.starts_with(':') {
+            continue;
+        }
+        let rhs = rest[eq_pos + 1..].trim();
+        if rhs.starts_with("None") {
+            return None;
+        }
+        let cleaned = rhs
+            .trim_matches(|c| c == '\'' || c == '"')
+            .split(|c: char| c == '\'' || c == '"' || c.is_whitespace() || c == '#')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !cleaned.is_empty() && cleaned != "None" {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn cuda_version_supports_gpu(cuda_ver: &str, gpu: &NvidiaGpuProbe) -> bool {
+    let mut parts = cuda_ver.trim().split('.');
+    let Some(maj) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+
+    if gpu.is_blackwell_or_newer() {
+        (maj, min) >= (12, 8)
+    } else {
+        maj >= 11
+    }
+}
+
+fn detect_python_torch_cuda_version(python_exe: &str) -> Option<String> {
+    let py_path = Path::new(python_exe);
+    if let Some(py_dir) = py_path.parent() {
+        let env_root = py_dir.parent().unwrap_or(py_dir);
+        let mut version_files = vec![
+            py_dir
+                .join("Lib")
+                .join("site-packages")
+                .join("torch")
+                .join("version.py"),
+            env_root
+                .join("Lib")
+                .join("site-packages")
+                .join("torch")
+                .join("version.py"),
+        ];
+        for py_ver in ["python3.11", "python3.12", "python3.10", "python3.13"] {
+            version_files.push(
+                env_root
+                    .join("lib")
+                    .join(py_ver)
+                    .join("site-packages")
+                    .join("torch")
+                    .join("version.py"),
+            );
+        }
+        for vf in version_files {
+            if let Ok(txt) = std::fs::read_to_string(&vf) {
+                return parse_torch_version_py_cuda(&txt);
+            }
+        }
+    }
+
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import importlib.util, pathlib; sp=importlib.util.find_spec('torch'); p=pathlib.Path(sp.origin).with_name('version.py') if sp and sp.origin else None; print(p.read_text(encoding='utf-8', errors='ignore') if p and p.exists() else '')",
+    ]);
+    augment_python_env_path(&mut cmd, python_exe);
+    apply_no_window(&mut cmd);
+    if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(4)) {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            return parse_torch_version_py_cuda(&txt);
+        }
+    }
+    None
+}
+
+fn is_python_cuda_ready_for_gpu(python_exe: &str, gpu: &NvidiaGpuProbe) -> bool {
+    if gpu.name.is_none() {
+        return true;
+    }
+    match detect_python_torch_cuda_version(python_exe) {
+        Some(cuda_ver) => cuda_version_supports_gpu(&cuda_ver, gpu),
+        None => false,
+    }
 }
 
 fn app_bin_dir() -> PathBuf {
@@ -136,35 +295,44 @@ fn detect_nvidia_gpu() -> NvidiaGpuProbe {
         ));
     }
 
+    let queries = [
+        "--query-gpu=name,memory.total,driver_version,compute_cap",
+        "--query-gpu=name,memory.total,driver_version",
+    ];
+
     for exe in candidates {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--query-gpu=name,memory.total,driver_version",
-            "--format=csv,noheader,nounits",
-        ]);
-        apply_no_window(&mut cmd);
-        if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(4)) {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(first_line) = text.lines().next() {
-                    let parts: Vec<&str> = first_line.split(',').collect();
-                    let name = parts
-                        .first()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let vram_mb = parts
-                        .get(1)
-                        .and_then(|s| s.trim().parse::<u64>().ok());
-                    let driver_version = parts
-                        .get(2)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if name.is_some() {
-                        return NvidiaGpuProbe {
-                            name,
-                            vram_mb,
-                            driver_version,
-                        };
+        for query in queries {
+            let mut cmd = Command::new(&exe);
+            cmd.args([query, "--format=csv,noheader,nounits"]);
+            apply_no_window(&mut cmd);
+            if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(4)) {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if let Some(first_line) = text.lines().next() {
+                        let parts: Vec<&str> = first_line.split(',').collect();
+                        let name = parts
+                            .first()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let vram_mb = parts
+                            .get(1)
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        let driver_version = parts
+                            .get(2)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && *s != "[N/A]");
+                        let compute_cap = parts
+                            .get(3)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && *s != "[N/A]");
+                        if name.is_some() {
+                            return NvidiaGpuProbe {
+                                name,
+                                vram_mb,
+                                driver_version,
+                                compute_cap,
+                            };
+                        }
                     }
                 }
             }
@@ -470,17 +638,40 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
             .vram_mb
             .map(|m| format!("{} MiB VRAM", m))
             .unwrap_or_else(|| "VRAM N/D".to_string());
+        let cap_txt = gpu
+            .compute_cap
+            .as_deref()
+            .map(|c| format!(" · sm_{}", c.replace('.', "")))
+            .unwrap_or_default();
+
+        let min_cu12: u32 = if cfg!(target_os = "windows") { 528 } else { 525 };
+        let min_blackwell: u32 = if cfg!(target_os = "windows") { 572 } else { 570 };
 
         if let Some(major) = parse_driver_major(gpu.driver_version.as_deref()) {
-            if major < 525 {
+            if gpu.is_blackwell_or_newer() && major < min_blackwell {
                 return DiagnosticCheck {
                     id: "gpu".to_string(),
                     category: "Hardware".to_string(),
                     title: "GPU NVIDIA y controlador".to_string(),
                     status: "warning".to_string(),
                     summary: format!(
-                        "{} ({}) detectada con driver antiguo ({}). PyTorch moderno requiere driver >= 525 para CUDA 12.",
-                        name, vram_txt, drv
+                        "{} ({}{}) detectada con driver {}. Las gráficas RTX serie 50 / Blackwell requieren driver >= {} para CUDA 12.8+.",
+                        name, vram_txt, cap_txt, drv, min_blackwell
+                    ),
+                    remediation: Some(
+                        "Actualiza el controlador Game Ready o Studio de NVIDIA desde nvidia.com/drivers para activar aceleración CUDA en arquitectura Blackwell.".to_string(),
+                    ),
+                };
+            }
+            if major < min_cu12 {
+                return DiagnosticCheck {
+                    id: "gpu".to_string(),
+                    category: "Hardware".to_string(),
+                    title: "GPU NVIDIA y controlador".to_string(),
+                    status: "warning".to_string(),
+                    summary: format!(
+                        "{} ({}{}) detectada con driver antiguo ({}). PyTorch con CUDA 12 requiere driver >= {}.",
+                        name, vram_txt, cap_txt, drv, min_cu12
                     ),
                     remediation: Some(
                         "Actualiza el controlador oficial de NVIDIA para aprovechar aceleración CUDA completa; de lo contrario se usará una versión compatible anterior o CPU.".to_string(),
@@ -494,7 +685,7 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
             category: "Hardware".to_string(),
             title: "GPU NVIDIA y controlador".to_string(),
             status: "ok".to_string(),
-            summary: format!("{} ({}) · Driver NVIDIA {}", name, vram_txt, drv),
+            summary: format!("{} ({}{}) · Driver NVIDIA {}", name, vram_txt, cap_txt, drv),
             remediation: None,
         }
     } else {
@@ -511,6 +702,15 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InstalledRuntimeCheck {
+    summary: String,
+    torch_cuda_version: Option<String>,
+    cuda_available: bool,
+    cuda_kernel_ok: bool,
+    cuda_error: Option<String>,
+}
+
 fn verify_python_environment_detailed(
     python_exe: &str,
     backend_dir: &Path,
@@ -521,7 +721,19 @@ fn verify_python_environment_detailed(
     }
     cmd.args([
         "-c",
-        "import sys, fastapi, uvicorn, whisperx, torch; import hardware; f=hardware.find_ffmpeg(); print(f'OK|py={sys.version.split()[0]}|torch={torch.__version__}|cuda={torch.cuda.is_available()}|ffmpeg={bool(f)}')",
+        concat!(
+            "import sys, fastapi, uvicorn, whisperx, torch; import hardware; ",
+            "f=hardware.find_ffmpeg(); ",
+            "cv=getattr(torch.version,'cuda',None); ",
+            "ca=bool(torch.cuda.is_available()); ",
+            "ko=False; ke='';\n",
+            "if ca:\n",
+            "    try:\n",
+            "        t=torch.zeros(4,device='cuda'); _=(t+1).item(); ko=True\n",
+            "    except Exception as e:\n",
+            "        ke=str(e).replace('\\n',' ')\n",
+            "print(f'OK|py={sys.version.split()[0]}|torch={torch.__version__}|cuda_build={cv}|cuda={ca}|kernel={ko}|ffmpeg={bool(f)}|err={ke}')"
+        ),
     ]);
     augment_python_env_path(&mut cmd, python_exe);
     apply_no_window(&mut cmd);
@@ -552,11 +764,22 @@ fn verify_python_environment_detailed(
     }
 }
 
-fn verify_core_imports_detailed(python_exe: &str) -> Result<(), String> {
+fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, String> {
     let mut cmd = Command::new(python_exe);
     cmd.args([
         "-c",
-        "import fastapi, uvicorn, whisperx, torch; print('OK')",
+        concat!(
+            "import fastapi, uvicorn, whisperx, torch; ",
+            "cv=getattr(torch.version,'cuda',None) or ''; ",
+            "ca=bool(torch.cuda.is_available()); ",
+            "ko=False; ke='';\n",
+            "if ca:\n",
+            "    try:\n",
+            "        t=torch.zeros(4,device='cuda'); _=(t+1).item(); ko=True\n",
+            "    except Exception as e:\n",
+            "        ke=str(e).replace('\\n',' ')\n",
+            "print(f'RUNTIME_OK|torch={torch.__version__}|cuda_ver={cv}|cuda={ca}|kernel={ko}|err={ke}')"
+        ),
     ]);
     augment_python_env_path(&mut cmd, python_exe);
     apply_no_window(&mut cmd);
@@ -567,22 +790,49 @@ fn verify_core_imports_detailed(python_exe: &str) -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
 
-    if out.status.success() && stdout.contains("OK") {
-        Ok(())
-    } else {
-        let combined = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("Proceso terminó con estado {:?}", out.status.code())
-        };
-        let hint = classify_install_error(&combined);
-        Err(format!(
-            "La verificación final de Python/WhisperX falló.{}\n\nDetalle técnico:\n{}",
-            hint, combined
-        ))
+    if let Some(marker_line) = stdout.lines().find(|l| l.contains("RUNTIME_OK|")) {
+        let mut torch_cuda_version: Option<String> = None;
+        let mut cuda_available = false;
+        let mut cuda_kernel_ok = false;
+        let mut cuda_error: Option<String> = None;
+
+        for part in marker_line.split('|') {
+            if let Some(v) = part.strip_prefix("cuda_ver=") {
+                if !v.trim().is_empty() && v.trim() != "None" {
+                    torch_cuda_version = Some(v.trim().to_string());
+                }
+            } else if let Some(v) = part.strip_prefix("cuda=") {
+                cuda_available = v.trim() == "True";
+            } else if let Some(v) = part.strip_prefix("kernel=") {
+                cuda_kernel_ok = v.trim() == "True";
+            } else if let Some(v) = part.strip_prefix("err=") {
+                if !v.trim().is_empty() {
+                    cuda_error = Some(v.trim().to_string());
+                }
+            }
+        }
+
+        return Ok(InstalledRuntimeCheck {
+            summary: marker_line.to_string(),
+            torch_cuda_version,
+            cuda_available,
+            cuda_kernel_ok,
+            cuda_error,
+        });
     }
+
+    let combined = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("Proceso terminó con estado {:?}", out.status.code())
+    };
+    let hint = classify_install_error(&combined);
+    Err(format!(
+        "La verificación final de Python/WhisperX falló.{}\n\nDetalle técnico:\n{}",
+        hint, combined
+    ))
 }
 
 fn classify_install_error(raw: &str) -> String {
@@ -714,29 +964,41 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
         "Verificando entorno Python, audio y hardware...".to_string(),
     );
     let app_clone = app.clone();
-    let (python_ready, python_path, gpu_probe, uv_available, free_disk_mb, preflight_issues) =
-        tokio::task::spawn_blocking(move || {
-            let candidate = resolve_python_executable();
-            let ready = verify_python_environment_fast(&candidate);
-            let gpu = detect_nvidia_gpu();
-            let uv_ok = find_uv_executable(&app_clone, false).is_some();
+    let (
+        python_ready,
+        cuda_ready,
+        python_path,
+        gpu_probe,
+        uv_available,
+        free_disk_mb,
+        preflight_issues,
+    ) = tokio::task::spawn_blocking(move || {
+        let candidate = resolve_python_executable();
+        let ready = verify_python_environment_fast(&candidate);
+        let gpu = detect_nvidia_gpu();
+        let cuda_ok = if ready {
+            is_python_cuda_ready_for_gpu(&candidate, &gpu)
+        } else {
+            gpu.name.is_none()
+        };
+        let uv_ok = find_uv_executable(&app_clone, false).is_some();
 
-            let os_check = check_os_runtime_dependencies();
-            let audio_check = check_audio_subsystem();
-            let (disk_mb, disk_check) = check_disk_space(gpu.name.is_some(), ready);
-            let gpu_check = check_gpu_probe(&gpu);
+        let os_check = check_os_runtime_dependencies();
+        let audio_check = check_audio_subsystem();
+        let (disk_mb, disk_check) = check_disk_space(gpu.name.is_some(), ready && cuda_ok);
+        let gpu_check = check_gpu_probe(&gpu);
 
-            let mut issues = Vec::new();
-            for chk in [os_check, audio_check, disk_check, gpu_check] {
-                if chk.status != "ok" {
-                    issues.push(chk);
-                }
+        let mut issues = Vec::new();
+        for chk in [os_check, audio_check, disk_check, gpu_check] {
+            if chk.status != "ok" {
+                issues.push(chk);
             }
+        }
 
-            (ready, Some(candidate), gpu, uv_ok, disk_mb, issues)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        (ready, cuda_ok, Some(candidate), gpu, uv_ok, disk_mb, issues)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Also allow dev mode where an external Meet Transcript backend is already listening on /health
     let mut final_ready = python_ready;
@@ -762,6 +1024,7 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
 
     Ok(SetupStatus {
         python_ready: final_ready,
+        cuda_ready,
         python_path: if final_ready { python_path } else { None },
         nvidia_gpu: gpu_probe.name,
         nvidia_driver: gpu_probe.driver_version,
@@ -844,7 +1107,7 @@ pub async fn run_system_diagnostics(
         if py_fast_ok {
             match verify_python_environment_detailed(&py_candidate, &backend_dir) {
                 Ok(info) => {
-                    let has_cuda = info.contains("cuda=True");
+                    let has_cuda = info.contains("cuda=True") && info.contains("kernel=True");
                     let has_ffmpeg = info.contains("ffmpeg=True");
                     checks.push(DiagnosticCheck {
                         id: "python_env".to_string(),
@@ -857,7 +1120,7 @@ pub async fn run_system_diagnostics(
                         },
                         summary: format!("Intérprete válido ({}) -> {}", py_candidate, info),
                         remediation: if gpu.name.is_some() && !has_cuda {
-                            Some("Tienes una GPU NVIDIA, pero este entorno Python tiene PyTorch sin CUDA activo. Puedes reinstalar el entorno desde el Asistente inicial.".to_string())
+                            Some("Tienes una GPU NVIDIA detectada, pero PyTorch no tiene kernels CUDA compatibles activos (p. ej. versión CPU o arquitectura sm_120 en CUDA antiguo). Abre Ajustes -> Abrir asistente inicial y pulsa 'Reparar e instalar soporte CUDA'.".to_string())
                         } else {
                             None
                         },
@@ -1145,6 +1408,19 @@ fn run_streaming_command(
         .env("CLICOLOR", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        let nvsmi = PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NVSMI");
+        if nvsmi.is_dir() {
+            let mut paths = vec![nvsmi];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
     apply_no_window(&mut cmd);
 
     let mut child = cmd
@@ -1232,7 +1508,10 @@ fn run_streaming_command(
     Ok(())
 }
 
-pub async fn install_python_backend(app: AppHandle) -> Result<String, String> {
+pub async fn install_python_backend(
+    app: AppHandle,
+    backend_state: Arc<BackendState>,
+) -> Result<String, String> {
     let backend_dir = resolve_backend_dir(&app);
     let req_path = backend_dir.join("requirements.txt");
     if !req_path.exists() {
@@ -1273,13 +1552,18 @@ pub async fn install_python_backend(app: AppHandle) -> Result<String, String> {
 
     let app_clone = app.clone();
     let result_python = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        // Stop any running managed uvicorn process before modifying venv so Windows releases DLL file locks.
+        backend_state.shutdown();
+        #[cfg(target_os = "windows")]
+        std::thread::sleep(Duration::from_millis(350));
+
         // 1. Hardware & disk space check
         emit_progress(
             &app_clone,
             "hardware",
             15.0,
             "Detectando hardware y espacio disponible",
-            "Comprobando GPU NVIDIA, controlador CUDA y almacenamiento libre en disco.",
+            "Comprobando GPU NVIDIA, arquitectura CUDA, controlador y almacenamiento libre en disco.",
             None,
         );
         let gpu = detect_nvidia_gpu();
@@ -1294,16 +1578,23 @@ pub async fn install_python_backend(app: AppHandle) -> Result<String, String> {
             ));
         }
 
-        // Use uv's --torch-backend so Step 4 (whisperx) never overwrites CUDA PyTorch with CPU PyPI wheels on Windows
-        // and never downloads 3.5 GB of CUDA libraries on CPU-only Linux machines.
-        let torch_backend = if has_cuda { "auto" } else { "cpu" };
+        let backend_candidates = select_cuda_backend_candidates(&gpu);
+        let primary_backend = backend_candidates.first().copied().unwrap_or("cpu");
 
         let hw_log = if let Some(ref g) = gpu.name {
+            let cap_label = gpu
+                .compute_cap
+                .as_deref()
+                .map(|c| format!(", sm_{}", c.replace('.', "")))
+                .unwrap_or_default();
             format!(
-                "GPU NVIDIA detectada: {} ({} MiB VRAM, driver {}) -> backend PyTorch seleccionado automáticamente (CUDA)",
+                "GPU NVIDIA detectada: {} ({} MiB VRAM{}, driver {}) -> canal PyTorch seleccionado: {} (alternativas: {})",
                 g,
                 gpu.vram_mb.unwrap_or(0),
-                gpu.driver_version.as_deref().unwrap_or("N/D")
+                cap_label,
+                gpu.driver_version.as_deref().unwrap_or("N/D"),
+                primary_backend,
+                backend_candidates.join(" -> ")
             )
         } else {
             "Sin GPU NVIDIA detectada -> se instalará PyTorch ligero optimizado para CPU".to_string()
@@ -1355,80 +1646,157 @@ pub async fn install_python_backend(app: AppHandle) -> Result<String, String> {
         let venv_python = managed_venv_python();
         let venv_py_str = venv_python.to_string_lossy().to_string();
 
-        // 3. Install PyTorch + TorchAudio matching hardware backend
-        let torch_exp = if has_cuda {
-            "Descargando e instalando PyTorch + TorchAudio con soporte CUDA compatible con tu controlador NVIDIA."
-        } else {
-            "Descargando e instalando PyTorch + TorchAudio optimizado para CPU."
-        };
-        emit_progress(
-            &app_clone,
-            "pytorch",
-            45.0,
-            "Instalando motor PyTorch",
-            torch_exp,
-            Some(format!(
-                "uv pip install torch torchaudio --torch-backend={}",
-                torch_backend
-            )),
-        );
-        run_streaming_command(
-            &app_clone,
-            "pytorch",
-            55.0,
-            "Instalando motor PyTorch",
-            torch_exp,
-            &uv_path,
-            &[
+        // Check if existing venv has CPU-only or incompatible CUDA torch so we force replacing torch wheels
+        let existing_cuda_ok = has_cuda
+            && venv_python.exists()
+            && is_python_cuda_ready_for_gpu(&venv_py_str, &gpu);
+
+        // 3. Install PyTorch + TorchAudio + WhisperX + backend requirements in a unified resolution pass
+        // with automatic fallback across compatible CUDA channels if a channel fails resolution or GPU kernel verification.
+        let mut last_error: Option<String> = None;
+        let mut verified_runtime: Option<InstalledRuntimeCheck> = None;
+
+        for (idx, &torch_backend) in backend_candidates.iter().enumerate() {
+            let force_reinstall_torch =
+                idx > 0 || (torch_backend != "cpu" && !existing_cuda_ok);
+
+            let install_title = if torch_backend == "cpu" {
+                "Instalando PyTorch (CPU) y WhisperX".to_string()
+            } else if idx == 0 {
+                format!("Instalando PyTorch ({}) y WhisperX", torch_backend)
+            } else {
+                format!(
+                    "Probando canal CUDA alternativo ({}) para PyTorch y WhisperX",
+                    torch_backend
+                )
+            };
+
+            let install_exp = if torch_backend == "cpu" {
+                "Instalando PyTorch optimizado para CPU, WhisperX, PyAnnote (diarización), FastAPI y FFmpeg embebido.".to_string()
+            } else {
+                format!(
+                    "Resolviendo conjuntamente PyTorch + TorchAudio ({}) con la versión exacta requerida por WhisperX, PyAnnote y FFmpeg embebido.",
+                    torch_backend
+                )
+            };
+
+            let mut pip_args = vec![
                 "pip".to_string(),
                 "install".to_string(),
                 "--python".to_string(),
                 venv_py_str.clone(),
                 format!("--torch-backend={}", torch_backend),
+            ];
+            if force_reinstall_torch {
+                for pkg in ["torch", "torchaudio", "torchvision"] {
+                    pip_args.push("--reinstall-package".to_string());
+                    pip_args.push(pkg.to_string());
+                }
+            }
+            pip_args.extend([
                 "torch".to_string(),
                 "torchaudio".to_string(),
-            ],
-        )?;
-
-        // 4. Install WhisperX + backend requirements keeping the exact same --torch-backend
-        let wx_exp = "Instalando WhisperX, PyAnnote (diarización de hablantes), FastAPI y FFmpeg embebido.";
-        emit_progress(
-            &app_clone,
-            "whisperx",
-            72.0,
-            "Instalando WhisperX y servidor local",
-            wx_exp,
-            Some("Instalando whisperx y dependencias de python-backend/requirements.txt...".to_string()),
-        );
-        run_streaming_command(
-            &app_clone,
-            "whisperx",
-            82.0,
-            "Instalando WhisperX y servidor local",
-            wx_exp,
-            &uv_path,
-            &[
-                "pip".to_string(),
-                "install".to_string(),
-                "--python".to_string(),
-                venv_py_str.clone(),
-                format!("--torch-backend={}", torch_backend),
                 "whisperx".to_string(),
                 "-r".to_string(),
                 req_path.to_string_lossy().to_string(),
-            ],
-        )?;
+            ]);
 
-        // 5. Verify installation with detailed error capture & save path in settings.json
-        emit_progress(
-            &app_clone,
-            "verify",
-            94.0,
-            "Verificando instalación",
-            "Comprobando que WhisperX, PyTorch y FastAPI cargan correctamente.",
-            None,
-        );
-        verify_core_imports_detailed(&venv_py_str)?;
+            emit_progress(
+                &app_clone,
+                "whisperx",
+                50.0 + (idx as f32 * 10.0).min(25.0),
+                &install_title,
+                &install_exp,
+                Some(format!(
+                    "uv pip install --torch-backend={} {}torch torchaudio whisperx -r requirements.txt",
+                    torch_backend,
+                    if force_reinstall_torch {
+                        "--reinstall-package torch/torchaudio/torchvision "
+                    } else {
+                        ""
+                    }
+                )),
+            );
+
+            if let Err(step_err) = run_streaming_command(
+                &app_clone,
+                "whisperx",
+                75.0,
+                &install_title,
+                &install_exp,
+                &uv_path,
+                &pip_args,
+            ) {
+                emit_progress(
+                    &app_clone,
+                    "whisperx",
+                    78.0,
+                    &install_title,
+                    &install_exp,
+                    Some(format!(
+                        "Aviso con canal {}: {}",
+                        torch_backend,
+                        step_err.lines().next().unwrap_or(&step_err)
+                    )),
+                );
+                last_error = Some(step_err);
+                continue;
+            }
+
+            // 4. Verify core imports AND real CUDA kernel execution on the GPU
+            emit_progress(
+                &app_clone,
+                "verify",
+                90.0,
+                "Verificando motor e instrucciones GPU",
+                "Comprobando carga de WhisperX, PyTorch y ejecución real en hardware.",
+                Some(format!("Verificando runtime con backend {}...", torch_backend)),
+            );
+
+            match verify_installed_runtime(&venv_py_str) {
+                Ok(rt) => {
+                    if torch_backend == "cpu" || (rt.cuda_available && rt.cuda_kernel_ok) {
+                        verified_runtime = Some(rt);
+                        break;
+                    }
+
+                    // Installed cleanly, but CUDA runtime/kernel did not activate on this channel
+                    let reason = rt.cuda_error.clone().unwrap_or_else(|| {
+                        format!(
+                            "cuda_ver={:?}, cuda_available={}, kernel_ok={}",
+                            rt.torch_cuda_version, rt.cuda_available, rt.cuda_kernel_ok
+                        )
+                    });
+                    emit_progress(
+                        &app_clone,
+                        "verify",
+                        92.0,
+                        "Verificando compatibilidad CUDA",
+                        &format!(
+                            "El canal {} instaló PyTorch ({}), pero CUDA no quedó activo ({}).",
+                            torch_backend,
+                            rt.summary,
+                            reason
+                        ),
+                        Some(format!(
+                            "Canal {} sin kernel CUDA activo ({})",
+                            torch_backend, reason
+                        )),
+                    );
+                    // Keep as fallback in case the OS driver needs an update/reboot, while trying remaining candidates
+                    verified_runtime = Some(rt);
+                }
+                Err(ver_err) => {
+                    last_error = Some(ver_err);
+                }
+            }
+        }
+
+        let Some(final_rt) = verified_runtime else {
+            return Err(last_error.unwrap_or_else(|| {
+                "No se pudo completar ni verificar la instalación de PyTorch y WhisperX.".to_string()
+            }));
+        };
 
         let mut settings_map = read_settings_json();
         settings_map.insert(
@@ -1437,13 +1805,24 @@ pub async fn install_python_backend(app: AppHandle) -> Result<String, String> {
         );
         write_settings_json(&settings_map)?;
 
+        let done_msg = if has_cuda && final_rt.cuda_available && final_rt.cuda_kernel_ok {
+            format!(
+                "El backend local está listo con aceleración GPU CUDA {} verificada.",
+                final_rt.torch_cuda_version.as_deref().unwrap_or("activa")
+            )
+        } else if has_cuda {
+            "Motor instalado (aviso: tu controlador NVIDIA actual no activó CUDA; actualiza el driver de NVIDIA o reinicia Windows si acabas de actualizarlo).".to_string()
+        } else {
+            "El backend local está listo para transcribir tus reuniones en modo CPU.".to_string()
+        };
+
         emit_progress(
             &app_clone,
             "done",
             100.0,
             "Motor WhisperX instalado",
-            "El backend local está listo para transcribir tus reuniones.",
-            Some(format!("Entorno verificado en {}", venv_py_str)),
+            &done_msg,
+            Some(format!("Entorno verificado en {} ({})", venv_py_str, final_rt.summary)),
         );
 
         Ok(venv_py_str)
@@ -1513,5 +1892,71 @@ mod tests {
     fn available_disk_mb_returns_value_for_temp_dir() {
         let mb = available_disk_mb(&std::env::temp_dir());
         assert!(mb.is_some());
+    }
+
+    #[test]
+    fn rtx_5060_blackwell_prefers_cu128_over_cu130() {
+        let rtx5060 = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce RTX 5060".to_string()),
+            vram_mb: Some(8192),
+            driver_version: Some("581.42".to_string()),
+            compute_cap: Some("12.0".to_string()),
+        };
+        assert!(rtx5060.is_blackwell_or_newer());
+        let backends = select_cuda_backend_candidates(&rtx5060);
+        assert_eq!(backends[0], "cu128");
+        assert!(backends.contains(&"cu129"));
+        assert!(!backends.contains(&"cu126"));
+    }
+
+    #[test]
+    fn standard_and_legacy_gpu_backend_selection() {
+        let rtx4070 = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce RTX 4070".to_string()),
+            vram_mb: Some(12288),
+            driver_version: Some("552.22".to_string()),
+            compute_cap: Some("8.9".to_string()),
+        };
+        assert!(!rtx4070.is_blackwell_or_newer());
+        assert_eq!(select_cuda_backend_candidates(&rtx4070)[0], "cu126");
+
+        let legacy = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce GTX 1060".to_string()),
+            vram_mb: Some(6144),
+            driver_version: Some("472.12".to_string()),
+            compute_cap: Some("6.1".to_string()),
+        };
+        assert_eq!(select_cuda_backend_candidates(&legacy), vec!["cu118", "cpu"]);
+
+        let no_gpu = NvidiaGpuProbe::default();
+        assert_eq!(select_cuda_backend_candidates(&no_gpu), vec!["cpu"]);
+    }
+
+    #[test]
+    fn parse_torch_version_detects_cpu_vs_cuda_and_blackwell_requirement() {
+        let cpu_ver = "__version__ = '2.8.0+cpu'\ncuda = None\n";
+        assert_eq!(parse_torch_version_py_cuda(cpu_ver), None);
+
+        let cu126_ver = "__version__ = '2.8.0+cu126'\ncuda: Optional[str] = '12.6'\n";
+        assert_eq!(
+            parse_torch_version_py_cuda(cu126_ver).as_deref(),
+            Some("12.6")
+        );
+
+        let cu128_ver = "__version__ = '2.8.0+cu128'\ncuda = \"12.8\"\n";
+        assert_eq!(
+            parse_torch_version_py_cuda(cu128_ver).as_deref(),
+            Some("12.8")
+        );
+
+        let rtx5060 = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce RTX 5060 Laptop GPU".to_string()),
+            vram_mb: Some(8192),
+            driver_version: Some("576.10".to_string()),
+            compute_cap: None,
+        };
+        assert!(rtx5060.is_blackwell_or_newer());
+        assert!(!cuda_version_supports_gpu("12.6", &rtx5060));
+        assert!(cuda_version_supports_gpu("12.8", &rtx5060));
     }
 }

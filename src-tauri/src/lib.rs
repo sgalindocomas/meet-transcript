@@ -25,8 +25,12 @@ async fn run_system_diagnostics(
 }
 
 #[tauri::command]
-async fn install_python_backend(app: AppHandle) -> Result<String, String> {
-    setup::install_python_backend(app).await
+async fn install_python_backend(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<String, String> {
+    let backend_state = Arc::clone(&state);
+    setup::install_python_backend(app, backend_state).await
 }
 
 #[tauri::command]

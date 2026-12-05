@@ -392,6 +392,22 @@
           <span>{gpu.gpu_warning}</span>
         </span>
         <div class="flex shrink-0 items-center gap-2">
+          {#if gpu.nvml_available && gpu.cuda_available === false}
+            <button
+              type="button"
+              onclick={async () => {
+                try {
+                  setupStatus = await tauriSetup.getStatus();
+                  onboardingOpen = true;
+                } catch (err) {
+                  notify(`Error abriendo asistente: ${err}`, true);
+                }
+              }}
+              class="rounded bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-500"
+            >
+              Activar CUDA
+            </button>
+          {/if}
           <button
             type="button"
             onclick={async () => {
@@ -584,6 +600,10 @@
       status={setupStatus}
       open={onboardingOpen}
       onPythonReady={async () => {
+        activeWs?.close();
+        activeWs = null;
+        backendReady = false;
+        gpuWarningDismissed = false;
         setupStatus = await tauriSetup.getStatus();
         await startBackendAndWs();
       }}

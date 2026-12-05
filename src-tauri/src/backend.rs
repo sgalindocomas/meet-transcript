@@ -101,13 +101,18 @@ pub fn augment_python_env_path(cmd: &mut Command, python_exe: &str) {
         extra_dirs.push(env_root.join("Library").join("usr").join("bin"));
         extra_dirs.push(env_root.join("Library").join("mingw-w64").join("bin"));
         extra_dirs.push(env_root.join("bin"));
-        extra_dirs.push(
-            env_root
-                .join("Lib")
-                .join("site-packages")
-                .join("torch")
-                .join("lib"),
-        );
+        let site_pkgs = env_root.join("Lib").join("site-packages");
+        extra_dirs.push(site_pkgs.join("torch").join("lib"));
+        let nvidia_pkgs = site_pkgs.join("nvidia");
+        if let Ok(entries) = fs::read_dir(&nvidia_pkgs) {
+            for entry in entries.flatten() {
+                let bin_dir = entry.path().join("bin");
+                if bin_dir.is_dir() {
+                    extra_dirs.push(bin_dir);
+                }
+            }
+        }
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NVSMI"));
     }
 
     #[cfg(not(target_os = "windows"))]

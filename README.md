@@ -42,10 +42,10 @@ Al abrir la app por primera vez aparecerá el **asistente de configuración paso
 1. **Motor WhisperX**: comprueba los requisitos del sistema e instala automáticamente el entorno local (o detecta un entorno Conda `whisperx` funcional existente).
 2. **Token de Hugging Face (PyAnnote)**: necesario para separar automáticamente a varios hablantes (`SPEAKER_00`, `SPEAKER_01`, ...):
    - Crea una cuenta gratuita en [huggingface.co](https://huggingface.co).
-   - Acepta las condiciones de uso de estos dos modelos:
-     - [`pyannote/speaker-diarization-3.1`](https://huggingface.co/pyannote/speaker-diarization-3.1)
-     - [`pyannote/segmentation-3.0`](https://huggingface.co/pyannote/segmentation-3.0)
-   - Genera un token tipo **Read** en [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) y pégalo en el asistente (o más adelante en **Ajustes**).
+   - Acepta las condiciones de uso de estos modelos:
+     - [`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1) *(modelo principal en WhisperX / PyAnnote 4.x)*
+     - [`pyannote/speaker-diarization-3.1`](https://huggingface.co/pyannote/speaker-diarization-3.1) y [`pyannote/segmentation-3.0`](https://huggingface.co/pyannote/segmentation-3.0) *(respaldo automático)*
+   - Genera un token tipo **Read** en [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (si eliges un token *Fine-grained*, marca *Read access to contents of all public gated repos you can access*) y pégalo en el asistente o en **Ajustes**.
    - *Nota*: si omites el token o este falla, la app seguirá transcribiendo con normalidad sin separación multi-hablante y te mostrará un aviso explicativo.
 3. **Tutorial rápido**: puedes marcar **"No volver a mostrar"** al finalizar (siempre accesible desde **Ajustes → Abrir asistente inicial**).
 

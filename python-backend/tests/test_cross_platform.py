@@ -54,6 +54,27 @@ class HardwareProfileTests(unittest.TestCase):
         self.assertEqual(profile["device"], "cuda")
         self.assertNotEqual(profile["compute_type"], "float16")
 
+    def test_cuda_blackwell_sm120_prefers_float16_over_int8(self) -> None:
+        profile_8gb = hardware.compute_recommended_profile(
+            cuda_available=True,
+            vram_total_mb=8192,
+            compute_capability="12.0",
+            ram_total_mb=32768,
+            cpu_cores=8,
+        )
+        self.assertEqual(profile_8gb["device"], "cuda")
+        self.assertEqual(profile_8gb["model"], "large-v3-turbo")
+        self.assertEqual(profile_8gb["compute_type"], "float16")
+
+        profile_4gb = hardware.compute_recommended_profile(
+            cuda_available=True,
+            vram_total_mb=4096,
+            compute_capability="12.0",
+            ram_total_mb=16384,
+            cpu_cores=8,
+        )
+        self.assertEqual(profile_4gb["compute_type"], "float16")
+
     def test_cpu_only_recommends_int8_and_warns(self) -> None:
         profile = hardware.compute_recommended_profile(
             cuda_available=False,
@@ -135,13 +156,56 @@ class ResilientPipelineAndDiagnosticsTests(unittest.TestCase):
         self.assertIsNotNone(warning)
         assert warning is not None
         self.assertIn("sin diarización", warning.lower())
-        self.assertIn("speaker-diarization-3.1", warning)
+        self.assertIn("speaker-diarization-community-1", warning)
+
+    def test_diarization_falls_back_from_community_1_to_3_1_on_gated_403(self) -> None:
+        aligned = {
+            "segments": [
+                {"start": 0.0, "end": 2.0, "text": "Hola mundo."},
+            ]
+        }
+        chosen_models: list[str] = []
+
+        class _FallbackDiarizer:
+            def __init__(self, model_name: str = "pyannote/speaker-diarization-community-1", token: str = "", device: str = "cpu") -> None:
+                if model_name == "pyannote/speaker-diarization-community-1":
+                    raise RuntimeError(
+                        "GatedRepoError: 403 Client Error. Cannot access gated repo for url "
+                        "https://huggingface.co/pyannote/speaker-diarization-community-1/resolve/main/config.yaml"
+                    )
+                chosen_models.append(model_name)
+
+            def __call__(self, audio_path: str, **kwargs: object) -> dict[str, str]:
+                return {"speaker": "SPEAKER_00"}
+
+        out_res, warning = pipeline.run_diarization_safely(
+            audio_path="dummy.wav",
+            aligned_result=aligned,
+            hf_token="hf_valid_for_3_1",
+            device="cpu",
+            min_speakers=None,
+            max_speakers=None,
+            progress_callback=lambda _p: None,
+            diarization_cls=_FallbackDiarizer,
+            assign_speakers_fn=lambda _d, r: {"segments": [{"start": 0.0, "end": 2.0, "text": "Hola mundo.", "speaker": "SPEAKER_00"}]},
+        )
+        self.assertIsNone(warning)
+        self.assertEqual(chosen_models, ["pyannote/speaker-diarization-3.1"])
+        self.assertEqual(out_res["segments"][0]["speaker"], "SPEAKER_00")
 
     def test_format_pipeline_error_translates_oom_and_dll(self) -> None:
         oom = pipeline.format_pipeline_error(RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"))
         self.assertIn("VRAM", oom)
         dll = pipeline.format_pipeline_error(RuntimeError("Library cublas64_12.dll is not found or cannot be loaded"))
         self.assertIn("Diagnóstico del sistema", dll)
+        sm120 = pipeline.format_pipeline_error(
+            RuntimeError("CUDA error: no kernel image is available for execution on the device")
+        )
+        self.assertIn("CUDA 12.8", sm120)
+        cublas_int8 = pipeline.format_pipeline_error(
+            RuntimeError("cuBLAS failed with status CUBLAS_STATUS_NOT_SUPPORTED")
+        )
+        self.assertIn("float16", cublas_int8)
 
     def test_db_migrates_legacy_schema_and_stores_warning_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
