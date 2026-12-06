@@ -427,6 +427,16 @@ class TranscriptDB:
             )
         return self.get_session_detail(session_id)
 
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> "TranscriptDB":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
     def delete_session(self, session_id: str) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

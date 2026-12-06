@@ -3,12 +3,17 @@ import type {
   AppSettings,
   AudioDevicesResponse,
   BackendInfo,
+  DiarizationProviderId,
   GpuStats,
+  HealthResponse,
+  ProvidersResponse,
   RecordingMode,
   RecordingResult,
   SessionDetail,
   SessionSummary,
   SetupStatus,
+  SherpaPrepareResponse,
+  SttProviderId,
   SystemDiagnosticsReport,
 } from './types';
 
@@ -44,28 +49,34 @@ export const tauriSetup = {
   getStatus: () => invoke<SetupStatus>('get_setup_status'),
   runDiagnostics: () => invoke<SystemDiagnosticsReport>('run_system_diagnostics'),
   installPythonBackend: () => invoke<string>('install_python_backend'),
+  installSherpaDependency: () => invoke<SetupStatus>('install_sherpa_dependency'),
   saveOnboardingPrefs: (params: {
     hfToken: string | null;
     localSpeakerName: string | null;
     onboardingCompleted: boolean;
-  }) => invoke<void>('save_onboarding_prefs', params),
+    sttProvider?: SttProviderId | null;
+    diarizationProvider?: DiarizationProviderId | null;
+  }) => invoke<SetupStatus>('save_onboarding_prefs', params),
 };
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+type ReqInit = RequestInit & { timeoutMs?: number };
+
+async function req<T>(path: string, init?: ReqInit): Promise<T> {
+  const { timeoutMs = 15000, ...fetchInit } = init ?? {};
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  const timeoutId = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (apiToken) {
       headers['X-API-Token'] = apiToken;
     }
     const res = await fetch(`${baseUrl}${path}`, {
-      ...init,
+      ...fetchInit,
       headers: {
         ...headers,
-        ...(init?.headers as Record<string, string> | undefined),
+        ...(fetchInit.headers as Record<string, string> | undefined),
       },
-      signal: init?.signal ?? controller.signal,
+      signal: fetchInit.signal ?? controller.signal,
     });
     if (!res.ok) {
       const text = await res.text();
@@ -78,7 +89,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
   }
 }
 
@@ -99,7 +110,13 @@ export const tauriAudio = {
 };
 
 export const backendApi = {
-  health: () => req<{ ok: boolean; watcher_active: boolean; hf_token_configured: boolean; gpu: GpuStats }>('/health'),
+  health: () => req<HealthResponse>('/health'),
+  getProviders: () => req<ProvidersResponse>('/providers'),
+  prepareSherpaModels: () =>
+    req<SherpaPrepareResponse>('/providers/sherpa-onnx/prepare', {
+      method: 'POST',
+      timeoutMs: 120_000,
+    }),
   hardware: () => req<GpuStats>('/hardware'),
   applyRecommendedHardware: () =>
     req<{ settings: AppSettings; hardware: GpuStats }>('/hardware/apply-recommended', { method: 'POST' }),
@@ -120,6 +137,8 @@ export const backendApi = {
     diarize?: boolean;
     min_speakers?: number | null;
     max_speakers?: number | null;
+    stt_provider?: SttProviderId | null;
+    diarization_provider?: DiarizationProviderId | null;
   }) => req<SessionSummary>('/jobs', { method: 'POST', body: JSON.stringify(payload) }),
   cancelJob: (id: string) => req<{ ok: boolean }>(`/jobs/${id}/cancel`, { method: 'POST' }),
   renameSession: (id: string, title: string) =>

@@ -1,9 +1,9 @@
 use crate::audio;
 use crate::backend::{
-    app_data_dir, apply_no_window, augment_python_env_path, backend_log_file_path, home_dir,
-    managed_venv_dir, managed_venv_python, probe_meet_transcript_health, resolve_backend_dir,
-    resolve_python_executable, run_output_with_timeout, settings_file_path,
-    verify_python_environment_fast, BackendState,
+    app_data_dir, apply_no_window, augment_python_env_path, backend_log_file_path,
+    ensure_backend_running, home_dir, managed_venv_dir, managed_venv_python,
+    probe_meet_transcript_health, resolve_backend_dir, resolve_python_executable,
+    run_output_with_timeout, settings_file_path, verify_python_environment_fast, BackendState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -45,6 +45,10 @@ pub struct SystemDiagnosticsReport {
 pub struct SetupStatus {
     pub python_ready: bool,
     pub cuda_ready: bool,
+    pub sherpa_ready: bool,
+    pub sherpa_models_ready: bool,
+    pub stt_provider: String,
+    pub diarization_provider: String,
     pub python_path: Option<String>,
     pub nvidia_gpu: Option<String>,
     pub nvidia_driver: Option<String>,
@@ -885,9 +889,8 @@ fn classify_install_error(raw: &str) -> String {
     String::new()
 }
 
-fn read_settings_json() -> serde_json::Map<String, serde_json::Value> {
-    let path = settings_file_path();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
+fn read_settings_json_from(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw) {
             return map;
         }
@@ -895,22 +898,37 @@ fn read_settings_json() -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::new()
 }
 
-fn write_settings_json(map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-    let path = settings_file_path();
+fn read_settings_json() -> serde_json::Map<String, serde_json::Value> {
+    read_settings_json_from(&settings_file_path())
+}
+
+fn write_settings_json_to(
+    path: &Path,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let formatted = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, formatted).map_err(|e| e.to_string())?;
+    std::fs::write(path, formatted).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
 
-fn has_hf_token_in_env_or_cache(settings_map: &serde_json::Map<String, serde_json::Value>) -> bool {
+fn write_settings_json(map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    write_settings_json_to(&settings_file_path(), map)
+}
+
+fn has_hf_token_with_sources(
+    settings_map: &serde_json::Map<String, serde_json::Value>,
+    env_hf_token: Option<&str>,
+    env_hub_token: Option<&str>,
+    cache_token_path: &Path,
+) -> bool {
     if settings_map
         .get("hf_token")
         .and_then(|v| v.as_str())
@@ -919,21 +937,213 @@ fn has_hf_token_in_env_or_cache(settings_map: &serde_json::Map<String, serde_jso
     {
         return true;
     }
-    for key in ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"] {
-        if std::env::var(key)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return true;
-        }
+    if env_hf_token.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || env_hub_token.map(|s| !s.trim().is_empty()).unwrap_or(false)
+    {
+        return true;
     }
-    let cached = home_dir().join(".cache").join("huggingface").join("token");
-    if let Ok(txt) = std::fs::read_to_string(cached) {
+    if let Ok(txt) = std::fs::read_to_string(cache_token_path) {
         if !txt.trim().is_empty() {
             return true;
         }
     }
     false
+}
+
+fn has_hf_token_in_env_or_cache(settings_map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let env_hf = std::env::var("HF_TOKEN").ok();
+    let env_hub = std::env::var("HUGGINGFACE_HUB_TOKEN").ok();
+    let cached = home_dir().join(".cache").join("huggingface").join("token");
+    has_hf_token_with_sources(
+        settings_map,
+        env_hf.as_deref(),
+        env_hub.as_deref(),
+        &cached,
+    )
+}
+
+fn resolve_stt_provider_from_map(
+    settings_map: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    match settings_map
+        .get("stt_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    {
+        Some("whisperx") => "whisperx".to_string(),
+        _ => "whisperx".to_string(),
+    }
+}
+
+fn resolve_diarization_provider_with_hf(
+    settings_map: &serde_json::Map<String, serde_json::Value>,
+    hf_token_present: bool,
+) -> String {
+    if let Some(raw) = settings_map
+        .get("diarization_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    {
+        if matches!(raw, "sherpa_onnx" | "pyannote" | "none") {
+            return raw.to_string();
+        }
+    }
+    if hf_token_present {
+        "pyannote".to_string()
+    } else {
+        "sherpa_onnx".to_string()
+    }
+}
+
+fn check_sherpa_package_installed(python_exe: &str) -> bool {
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sherpa_onnx') is not None else 1)",
+    ]);
+    augment_python_env_path(&mut cmd, python_exe);
+    apply_no_window(&mut cmd);
+    run_output_with_timeout(&mut cmd, Duration::from_secs(6))
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn sherpa_model_paths_in(data_dir: &Path) -> (PathBuf, PathBuf) {
+    let sherpa_dir = data_dir.join("models").join("sherpa-onnx");
+    let seg_model = sherpa_dir
+        .join("sherpa-onnx-pyannote-segmentation-3-0")
+        .join("model.onnx");
+    let emb_model = sherpa_dir.join("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+    (seg_model, emb_model)
+}
+
+fn are_sherpa_models_ready_in(data_dir: &Path) -> bool {
+    let (seg_model, emb_model) = sherpa_model_paths_in(data_dir);
+    is_non_empty_file(&seg_model) && is_non_empty_file(&emb_model)
+}
+
+fn build_diarization_diagnostic_check(
+    stt_provider: &str,
+    diarization_provider: &str,
+    python_ready: bool,
+    sherpa_ready: bool,
+    sherpa_models_ready: bool,
+    hf_token_present: bool,
+) -> DiagnosticCheck {
+    let stt_label = match stt_provider {
+        "whisperx" => "WhisperX (Local)",
+        other => other,
+    };
+
+    match diarization_provider {
+        "sherpa_onnx" => {
+            if !python_ready {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "error".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: Sherpa-ONNX (Local). Falta instalar el entorno Python/WhisperX base.",
+                        stt_label
+                    ),
+                    remediation: Some(
+                        "Abre el Asistente inicial y pulsa 'Instalar motor WhisperX' antes de instalar Sherpa-ONNX."
+                            .to_string(),
+                    ),
+                }
+            } else if !sherpa_ready {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "warning".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: Sherpa-ONNX (Local). El paquete Python sherpa-onnx aún no está instalado.",
+                        stt_label
+                    ),
+                    remediation: Some(
+                        "Instala el complemento Sherpa-ONNX desde Ajustes o el Asistente inicial (sin reinstalar PyTorch)."
+                            .to_string(),
+                    ),
+                }
+            } else if !sherpa_models_ready {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "warning".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: Sherpa-ONNX (Local). Paquete listo; los modelos ONNX locales (~34 MB) se descargarán automáticamente al usarlos o desde Ajustes.",
+                        stt_label
+                    ),
+                    remediation: Some(
+                        "Puedes pre-descargar los modelos locales de Sherpa-ONNX desde Ajustes -> Proveedores IA."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "ok".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: Sherpa-ONNX (Local). Paquete y modelos ONNX listos para uso offline.",
+                        stt_label
+                    ),
+                    remediation: None,
+                }
+            }
+        }
+        "pyannote" => {
+            if hf_token_present {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "ok".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: PyAnnote (Hugging Face). Token de Hugging Face configurado.",
+                        stt_label
+                    ),
+                    remediation: None,
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "providers_diarization".to_string(),
+                    category: "Motor IA".to_string(),
+                    title: "Proveedores IA activos (STT y Diarización)".to_string(),
+                    status: "warning".to_string(),
+                    summary: format!(
+                        "STT: {} · Diarización: PyAnnote (Hugging Face). Falta configurar el token HF_TOKEN para identificar hablantes.",
+                        stt_label
+                    ),
+                    remediation: Some(
+                        "Añade tu token de Hugging Face en Ajustes o cambia el proveedor de diarización a Sherpa-ONNX (Local)."
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+        _ => DiagnosticCheck {
+            id: "providers_diarization".to_string(),
+            category: "Motor IA".to_string(),
+            title: "Proveedores IA activos (STT y Diarización)".to_string(),
+            status: "ok".to_string(),
+            summary: format!(
+                "STT: {} · Diarización: Sin diarización (desactivada).",
+                stt_label
+            ),
+            remediation: None,
+        },
+    }
 }
 
 fn default_speaker_name(settings_map: &serde_json::Map<String, serde_json::Value>) -> String {
@@ -967,6 +1177,8 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
     let (
         python_ready,
         cuda_ready,
+        sherpa_ready,
+        sherpa_models_ready,
         python_path,
         gpu_probe,
         uv_available,
@@ -975,6 +1187,12 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
     ) = tokio::task::spawn_blocking(move || {
         let candidate = resolve_python_executable();
         let ready = verify_python_environment_fast(&candidate);
+        let sherpa_pkg_ready = if ready {
+            check_sherpa_package_installed(&candidate)
+        } else {
+            false
+        };
+        let sherpa_models_ok = are_sherpa_models_ready_in(&app_data_dir());
         let gpu = detect_nvidia_gpu();
         let cuda_ok = if ready {
             is_python_cuda_ready_for_gpu(&candidate, &gpu)
@@ -995,7 +1213,17 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
             }
         }
 
-        (ready, cuda_ok, Some(candidate), gpu, uv_ok, disk_mb, issues)
+        (
+            ready,
+            cuda_ok,
+            sherpa_pkg_ready,
+            sherpa_models_ok,
+            Some(candidate),
+            gpu,
+            uv_ok,
+            disk_mb,
+            issues,
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1020,11 +1248,17 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let hf_token_present = has_hf_token_in_env_or_cache(&settings_map);
+    let stt_provider = resolve_stt_provider_from_map(&settings_map);
+    let diarization_provider = resolve_diarization_provider_with_hf(&settings_map, hf_token_present);
     let local_speaker_name = default_speaker_name(&settings_map);
 
     Ok(SetupStatus {
         python_ready: final_ready,
         cuda_ready,
+        sherpa_ready,
+        sherpa_models_ready,
+        stt_provider,
+        diarization_provider,
         python_path: if final_ready { python_path } else { None },
         nvidia_gpu: gpu_probe.name,
         nvidia_driver: gpu_probe.driver_version,
@@ -1173,6 +1407,26 @@ pub async fn run_system_diagnostics(
                 ),
             });
         }
+
+        // 7. Active STT & Diarization providers readiness
+        let settings_map = read_settings_json();
+        let hf_present = has_hf_token_in_env_or_cache(&settings_map);
+        let stt_provider = resolve_stt_provider_from_map(&settings_map);
+        let diarization_provider = resolve_diarization_provider_with_hf(&settings_map, hf_present);
+        let sherpa_pkg_ok = if py_fast_ok {
+            check_sherpa_package_installed(&py_candidate)
+        } else {
+            false
+        };
+        let sherpa_models_ok = are_sherpa_models_ready_in(&app_data_dir());
+        checks.push(build_diarization_diagnostic_check(
+            &stt_provider,
+            &diarization_provider,
+            py_fast_ok,
+            sherpa_pkg_ok,
+            sherpa_models_ok,
+            hf_present,
+        ));
 
         // Read tail of backend.log on disk if memory logs are empty
         let log_file_lines: Vec<String> = std::fs::read_to_string(backend_log_file_path())
@@ -1844,12 +2098,198 @@ pub async fn install_python_backend(
     result_python
 }
 
-pub fn save_onboarding_prefs(
+fn verify_sherpa_import(python_exe: &str) -> Result<(), String> {
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import sherpa_onnx; print(getattr(sherpa_onnx, '__version__', 'ok'))",
+    ]);
+    augment_python_env_path(&mut cmd, python_exe);
+    apply_no_window(&mut cmd);
+
+    let out = run_output_with_timeout(&mut cmd, Duration::from_secs(15)).map_err(|e| {
+        format!(
+            "No se pudo lanzar {} para verificar sherpa-onnx: {}",
+            python_exe, e
+        )
+    })?;
+
+    if out.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let combined = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("Proceso terminó con estado {:?}", out.status.code())
+    };
+    let hint = classify_install_error(&combined);
+    Err(format!(
+        "La verificación nativa de sherpa-onnx falló.{}\n\nDetalle técnico:\n{}",
+        hint, combined
+    ))
+}
+
+pub async fn install_sherpa_dependency(
+    app: AppHandle,
+    backend_state: Arc<BackendState>,
+) -> Result<SetupStatus, String> {
+    let python_check = tokio::task::spawn_blocking(|| {
+        let candidate = resolve_python_executable();
+        let ready = verify_python_environment_fast(&candidate);
+        (candidate, ready)
+    })
+    .await
+    .map_err(|e| {
+        let msg = e.to_string();
+        emit_progress(
+            &app,
+            "error",
+            0.0,
+            "Error verificando Python",
+            &msg,
+            Some(msg.clone()),
+        );
+        msg
+    })?;
+
+    let (python_exe, py_ready) = python_check;
+    if !py_ready {
+        let msg = format!(
+            "No se encontró un entorno Python con WhisperX instalado (candidato probado: {}). Instala primero el motor base desde el asistente inicial.",
+            python_exe
+        );
+        emit_progress(
+            &app,
+            "error",
+            0.0,
+            "Entorno Python no encontrado",
+            &msg,
+            Some(msg.clone()),
+        );
+        return Err(msg);
+    }
+
+    let uv_path = match ensure_uv(&app).await {
+        Ok(p) => p,
+        Err(e) => {
+            emit_progress(&app, "error", 0.0, "Error preparando uv", &e, Some(e.clone()));
+            return Err(e);
+        }
+    };
+
+    let app_clone = app.clone();
+    let python_for_install = python_exe.clone();
+    let state_for_install = Arc::clone(&backend_state);
+
+    let install_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        state_for_install.shutdown();
+        #[cfg(target_os = "windows")]
+        std::thread::sleep(Duration::from_millis(350));
+
+        emit_progress(
+            &app_clone,
+            "sherpa",
+            30.0,
+            "Instalando motor local Sherpa-ONNX",
+            "Instalando sherpa-onnx>=1.10.30 en el entorno Python existente (sin reinstalar PyTorch).",
+            Some(format!(
+                "uv pip install --python {} sherpa-onnx>=1.10.30",
+                python_for_install
+            )),
+        );
+
+        run_streaming_command(
+            &app_clone,
+            "sherpa",
+            65.0,
+            "Instalando Sherpa-ONNX",
+            "Descargando e instalando sherpa-onnx>=1.10.30 con uv...",
+            &uv_path,
+            &[
+                "pip".to_string(),
+                "install".to_string(),
+                "--python".to_string(),
+                python_for_install.clone(),
+                "sherpa-onnx>=1.10.30".to_string(),
+            ],
+        )?;
+
+        emit_progress(
+            &app_clone,
+            "verify",
+            85.0,
+            "Verificando Sherpa-ONNX",
+            "Comprobando la carga nativa de sherpa_onnx en el entorno Python.",
+            None,
+        );
+
+        verify_sherpa_import(&python_for_install)?;
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Err(ref err_msg) = install_result {
+        // Restore the local backend even if the optional package install failed so the app stays responsive.
+        let _ = ensure_backend_running(&app, &backend_state).await;
+        emit_progress(
+            &app,
+            "error",
+            0.0,
+            "Error instalando Sherpa-ONNX",
+            err_msg,
+            Some(err_msg.clone()),
+        );
+        return Err(err_msg.clone());
+    }
+
+    emit_progress(
+        &app,
+        "restart",
+        94.0,
+        "Reiniciando servidor local Python",
+        "Volviendo a iniciar el servidor local con Sherpa-ONNX disponible...",
+        None,
+    );
+
+    if let Err(restart_err) = ensure_backend_running(&app, &backend_state).await {
+        emit_progress(
+            &app,
+            "error",
+            0.0,
+            "Error reiniciando servidor local",
+            &restart_err,
+            Some(restart_err.clone()),
+        );
+        return Err(restart_err);
+    }
+
+    emit_progress(
+        &app,
+        "done",
+        100.0,
+        "Sherpa-ONNX instalado",
+        "El motor local Sherpa-ONNX está listo en el entorno Python.",
+        Some(format!("sherpa-onnx verificado en {}", python_exe)),
+    );
+
+    get_setup_status(&app, backend_state.current_port()).await
+}
+
+fn apply_onboarding_prefs_to_map(
+    map: &mut serde_json::Map<String, serde_json::Value>,
     hf_token: Option<String>,
     local_speaker_name: Option<String>,
     onboarding_completed: bool,
+    stt_provider: Option<String>,
+    diarization_provider: Option<String>,
 ) -> Result<(), String> {
-    let mut map = read_settings_json();
     if let Some(tok) = hf_token {
         let trimmed = tok.trim();
         if !trimmed.is_empty() {
@@ -1868,16 +2308,112 @@ pub fn save_onboarding_prefs(
             );
         }
     }
+    if let Some(stt) = stt_provider {
+        let trimmed = stt.trim();
+        if !trimmed.is_empty() {
+            if trimmed != "whisperx" {
+                return Err(format!("Proveedor STT no soportado: {}", trimmed));
+            }
+            map.insert(
+                "stt_provider".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(diar) = diarization_provider {
+        let trimmed = diar.trim();
+        if !trimmed.is_empty() {
+            if !matches!(trimmed, "sherpa_onnx" | "pyannote" | "none") {
+                return Err(format!(
+                    "Proveedor de diarización no soportado: {}",
+                    trimmed
+                ));
+            }
+            map.insert(
+                "diarization_provider".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
     map.insert(
         "onboarding_completed".to_string(),
         serde_json::Value::Bool(onboarding_completed),
     );
-    write_settings_json(&map)
+    Ok(())
+}
+
+fn save_onboarding_prefs_to_path(
+    path: &Path,
+    hf_token: Option<String>,
+    local_speaker_name: Option<String>,
+    onboarding_completed: bool,
+    stt_provider: Option<String>,
+    diarization_provider: Option<String>,
+) -> Result<(), String> {
+    let mut map = read_settings_json_from(path);
+    apply_onboarding_prefs_to_map(
+        &mut map,
+        hf_token,
+        local_speaker_name,
+        onboarding_completed,
+        stt_provider,
+        diarization_provider,
+    )?;
+    write_settings_json_to(path, &map)
+}
+
+pub fn save_onboarding_prefs(
+    hf_token: Option<String>,
+    local_speaker_name: Option<String>,
+    onboarding_completed: bool,
+    stt_provider: Option<String>,
+    diarization_provider: Option<String>,
+) -> Result<(), String> {
+    save_onboarding_prefs_to_path(
+        &settings_file_path(),
+        hf_token,
+        local_speaker_name,
+        onboarding_completed,
+        stt_provider,
+        diarization_provider,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "meet_transcript_test_{}_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq,
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self { path: dir }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn classify_install_error_detects_vcredist_and_disk_space() {
@@ -1958,5 +2494,336 @@ mod tests {
         assert!(rtx5060.is_blackwell_or_newer());
         assert!(!cuda_version_supports_gpu("12.6", &rtx5060));
         assert!(cuda_version_supports_gpu("12.8", &rtx5060));
+    }
+
+    #[test]
+    fn sherpa_models_ready_requires_both_non_empty_onnx_files() {
+        let tmp = TempDirGuard::new("sherpa_models");
+        assert!(!are_sherpa_models_ready_in(&tmp.path));
+
+        let (seg_path, emb_path) = sherpa_model_paths_in(&tmp.path);
+        std::fs::create_dir_all(seg_path.parent().unwrap()).unwrap();
+        std::fs::write(&seg_path, b"onnx-seg").unwrap();
+        // Only segmentation model exists
+        assert!(!are_sherpa_models_ready_in(&tmp.path));
+
+        // Zero-byte embedding model must still return false
+        std::fs::write(&emb_path, b"").unwrap();
+        assert!(!are_sherpa_models_ready_in(&tmp.path));
+
+        // Non-empty embedding model makes both ready
+        std::fs::write(&emb_path, b"onnx-emb").unwrap();
+        assert!(are_sherpa_models_ready_in(&tmp.path));
+    }
+
+    #[test]
+    fn diarization_provider_migration_heuristic_respects_decision_4() {
+        let empty = serde_json::Map::new();
+        assert_eq!(resolve_stt_provider_from_map(&empty), "whisperx");
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&empty, false),
+            "sherpa_onnx"
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&empty, true),
+            "pyannote"
+        );
+
+        let mut explicit_sherpa = serde_json::Map::new();
+        explicit_sherpa.insert(
+            "diarization_provider".to_string(),
+            serde_json::Value::String("sherpa_onnx".to_string()),
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&explicit_sherpa, true),
+            "sherpa_onnx"
+        );
+
+        let mut explicit_none = serde_json::Map::new();
+        explicit_none.insert(
+            "diarization_provider".to_string(),
+            serde_json::Value::String("none".to_string()),
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&explicit_none, true),
+            "none"
+        );
+
+        let mut explicit_pyannote = serde_json::Map::new();
+        explicit_pyannote.insert(
+            "diarization_provider".to_string(),
+            serde_json::Value::String("pyannote".to_string()),
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&explicit_pyannote, false),
+            "pyannote"
+        );
+
+        let mut invalid = serde_json::Map::new();
+        invalid.insert(
+            "diarization_provider".to_string(),
+            serde_json::Value::String("unknown".to_string()),
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&invalid, true),
+            "pyannote"
+        );
+        assert_eq!(
+            resolve_diarization_provider_with_hf(&invalid, false),
+            "sherpa_onnx"
+        );
+    }
+
+    #[test]
+    fn has_hf_token_with_sources_checks_map_env_and_cache_file() {
+        let tmp = TempDirGuard::new("hf_sources");
+        let missing_cache = tmp.path.join("missing_token");
+        let empty = serde_json::Map::new();
+
+        assert!(!has_hf_token_with_sources(&empty, None, None, &missing_cache));
+        assert!(!has_hf_token_with_sources(
+            &empty,
+            Some("   "),
+            Some("\n"),
+            &missing_cache
+        ));
+
+        assert!(has_hf_token_with_sources(
+            &empty,
+            Some("hf_env_123"),
+            None,
+            &missing_cache
+        ));
+        assert!(has_hf_token_with_sources(
+            &empty,
+            None,
+            Some("hf_hub_456"),
+            &missing_cache
+        ));
+
+        let mut map_with_ws = serde_json::Map::new();
+        map_with_ws.insert(
+            "hf_token".to_string(),
+            serde_json::Value::String("   ".to_string()),
+        );
+        assert!(!has_hf_token_with_sources(
+            &map_with_ws,
+            None,
+            None,
+            &missing_cache
+        ));
+
+        let mut map_with_tok = serde_json::Map::new();
+        map_with_tok.insert(
+            "hf_token".to_string(),
+            serde_json::Value::String("hf_map_789".to_string()),
+        );
+        assert!(has_hf_token_with_sources(
+            &map_with_tok,
+            None,
+            None,
+            &missing_cache
+        ));
+
+        let cache_file = tmp.path.join("token");
+        std::fs::write(&cache_file, "  \n").unwrap();
+        assert!(!has_hf_token_with_sources(&empty, None, None, &cache_file));
+
+        std::fs::write(&cache_file, "hf_cached_abc\n").unwrap();
+        assert!(has_hf_token_with_sources(&empty, None, None, &cache_file));
+    }
+
+    #[test]
+    fn save_onboarding_prefs_to_path_validates_and_persists_providers_with_0o600() {
+        let tmp = TempDirGuard::new("onboarding_prefs");
+        let settings_path = tmp.path.join("nested").join("settings.json");
+
+        save_onboarding_prefs_to_path(
+            &settings_path,
+            Some("  hf_test_secret  ".to_string()),
+            Some("  Salva  ".to_string()),
+            true,
+            Some("whisperx".to_string()),
+            Some("sherpa_onnx".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&settings_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = read_settings_json_from(&settings_path);
+        assert_eq!(
+            loaded.get("hf_token").and_then(|v| v.as_str()),
+            Some("hf_test_secret")
+        );
+        assert_eq!(
+            loaded.get("local_speaker_name").and_then(|v| v.as_str()),
+            Some("Salva")
+        );
+        assert_eq!(
+            loaded.get("onboarding_completed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            loaded.get("stt_provider").and_then(|v| v.as_str()),
+            Some("whisperx")
+        );
+        assert_eq!(
+            loaded.get("diarization_provider").and_then(|v| v.as_str()),
+            Some("sherpa_onnx")
+        );
+
+        // Passing None / empty preserves existing keys
+        save_onboarding_prefs_to_path(
+            &settings_path,
+            None,
+            Some("   ".to_string()),
+            false,
+            None,
+            Some("".to_string()),
+        )
+        .unwrap();
+        let preserved = read_settings_json_from(&settings_path);
+        assert_eq!(
+            preserved.get("hf_token").and_then(|v| v.as_str()),
+            Some("hf_test_secret")
+        );
+        assert_eq!(
+            preserved.get("local_speaker_name").and_then(|v| v.as_str()),
+            Some("Salva")
+        );
+        assert_eq!(
+            preserved.get("stt_provider").and_then(|v| v.as_str()),
+            Some("whisperx")
+        );
+        assert_eq!(
+            preserved
+                .get("diarization_provider")
+                .and_then(|v| v.as_str()),
+            Some("sherpa_onnx")
+        );
+        assert_eq!(
+            preserved
+                .get("onboarding_completed")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        // Invalid STT / diarization provider returns Err and does not corrupt existing file
+        let err_stt = save_onboarding_prefs_to_path(
+            &settings_path,
+            None,
+            None,
+            true,
+            Some("cloud_xyz".to_string()),
+            None,
+        );
+        assert!(err_stt.is_err());
+
+        let err_diar = save_onboarding_prefs_to_path(
+            &settings_path,
+            None,
+            None,
+            true,
+            None,
+            Some("invalid_diar".to_string()),
+        );
+        assert!(err_diar.is_err());
+
+        let still_intact = read_settings_json_from(&settings_path);
+        assert_eq!(
+            still_intact
+                .get("diarization_provider")
+                .and_then(|v| v.as_str()),
+            Some("sherpa_onnx")
+        );
+        assert_eq!(
+            still_intact
+                .get("onboarding_completed")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn diarization_diagnostic_check_reports_expected_statuses() {
+        let no_py = build_diarization_diagnostic_check(
+            "whisperx",
+            "sherpa_onnx",
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(no_py.id, "providers_diarization");
+        assert_eq!(no_py.status, "error");
+        assert!(no_py.remediation.is_some());
+
+        let no_pkg = build_diarization_diagnostic_check(
+            "whisperx",
+            "sherpa_onnx",
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(no_pkg.status, "warning");
+        assert!(no_pkg.summary.contains("sherpa-onnx"));
+
+        let no_models = build_diarization_diagnostic_check(
+            "whisperx",
+            "sherpa_onnx",
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(no_models.status, "warning");
+        assert!(no_models.summary.contains("modelos ONNX"));
+
+        let sherpa_ok = build_diarization_diagnostic_check(
+            "whisperx",
+            "sherpa_onnx",
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(sherpa_ok.status, "ok");
+        assert!(sherpa_ok.remediation.is_none());
+
+        let pyannote_no_tok = build_diarization_diagnostic_check(
+            "whisperx",
+            "pyannote",
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(pyannote_no_tok.status, "warning");
+
+        let pyannote_ok = build_diarization_diagnostic_check(
+            "whisperx",
+            "pyannote",
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(pyannote_ok.status, "ok");
+        assert!(pyannote_ok.remediation.is_none());
+
+        let none_ok =
+            build_diarization_diagnostic_check("whisperx", "none", true, false, false, false);
+        assert_eq!(none_ok.status, "ok");
+        assert!(none_ok.summary.contains("Sin diarización"));
     }
 }

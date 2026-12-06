@@ -22,6 +22,11 @@ from exporter import export_to_directory, render_transcript
 from gpu import GpuMonitor
 from hardware import configure_native_runtime_paths, ensure_ffmpeg_in_path
 from pipeline import TranscriptionJob, WhisperXWorker
+from sherpa_diarizer import (
+    ensure_sherpa_models,
+    is_sherpa_models_ready,
+    is_sherpa_package_installed,
+)
 from watcher import FolderWatcher
 
 
@@ -71,6 +76,7 @@ def _enqueue_watched_file(audio_path: Path) -> None:
         model=model_name,
     )
     broadcast_threadsafe({"type": "session_created", "session": session})
+    diarize = settings.diarization_provider != "none"
     worker.enqueue(
         TranscriptionJob(
             session_id=session["id"],
@@ -80,11 +86,13 @@ def _enqueue_watched_file(audio_path: Path) -> None:
             model=settings.model,
             batch_size=settings.batch_size,
             compute_type=settings.compute_type,
-            diarize=True,
+            diarize=diarize,
             min_speakers=settings.min_speakers,
             max_speakers=settings.max_speakers,
             local_speaker_name=settings.local_speaker_name,
             move_to_processed_dir=settings.processed_dir,
+            stt_provider=settings.stt_provider,
+            diarization_provider=settings.diarization_provider,
         )
     )
 
@@ -188,6 +196,8 @@ class TranscribeRequest(BaseModel):
     diarize: bool = True
     min_speakers: Optional[int] = None
     max_speakers: Optional[int] = None
+    stt_provider: Optional[Literal["whisperx"]] = None
+    diarization_provider: Optional[Literal["sherpa_onnx", "pyannote", "none"]] = None
 
 
 class RenameSessionRequest(BaseModel):
@@ -244,6 +254,83 @@ def health() -> Dict[str, Any]:
         "watcher_active": folder_watcher.active,
         "hf_token_configured": bool(resolve_hf_token(settings)),
         "gpu": gpu_monitor.snapshot(),
+        "stt_provider": settings.stt_provider,
+        "diarization_provider": settings.diarization_provider,
+        "sherpa_ready": is_sherpa_package_installed(),
+        "sherpa_models_ready": is_sherpa_models_ready(),
+    }
+
+
+@app.get("/providers")
+def get_providers() -> Dict[str, Any]:
+    settings = load_settings()
+    token_ok = bool(resolve_hf_token(settings))
+    sherpa_pkg = is_sherpa_package_installed()
+    sherpa_models = is_sherpa_models_ready()
+    return {
+        "stt_providers": [
+            {
+                "id": "whisperx",
+                "name": "WhisperX (Local)",
+                "kind": "local",
+                "ready": True,
+                "requires_token": False,
+            }
+        ],
+        "diarization_providers": [
+            {
+                "id": "sherpa_onnx",
+                "name": "Sherpa-ONNX (Local)",
+                "kind": "local",
+                "ready": sherpa_pkg,
+                "package_installed": sherpa_pkg,
+                "models_downloaded": sherpa_models,
+                "requires_token": False,
+            },
+            {
+                "id": "pyannote",
+                "name": "PyAnnote (Hugging Face)",
+                "kind": "local",
+                "ready": token_ok,
+                "requires_token": True,
+                "token_configured": token_ok,
+            },
+            {
+                "id": "none",
+                "name": "Sin diarización",
+                "kind": "none",
+                "ready": True,
+                "requires_token": False,
+            },
+        ],
+        "active": {
+            "stt_provider": settings.stt_provider,
+            "diarization_provider": settings.diarization_provider,
+            "sherpa_clustering_threshold": settings.sherpa_clustering_threshold,
+        },
+    }
+
+
+@app.post("/providers/sherpa-onnx/prepare")
+async def prepare_sherpa_onnx() -> Dict[str, Any]:
+    if not is_sherpa_package_installed():
+        raise HTTPException(
+            status_code=400,
+            detail="El paquete 'sherpa-onnx' no está instalado en el entorno Python.",
+        )
+    try:
+        seg_path, emb_path = await asyncio.to_thread(ensure_sherpa_models)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"No se pudieron descargar los modelos locales Sherpa-ONNX: {exc}",
+        ) from exc
+    return {
+        "ok": True,
+        "sherpa_ready": is_sherpa_package_installed(),
+        "sherpa_models_ready": is_sherpa_models_ready(),
+        "segmentation_model": str(seg_path),
+        "embedding_model": str(emb_path),
     }
 
 
@@ -300,6 +387,9 @@ def create_transcription_job(req: TranscribeRequest) -> Dict[str, Any]:
     requested_model = req.model or settings.model
     display_model = _resolve_model_for_display(requested_model)
     batch_size = req.batch_size if req.batch_size is not None else settings.batch_size
+    stt_provider = req.stt_provider or settings.stt_provider
+    diarization_provider = req.diarization_provider or settings.diarization_provider
+    diarize = req.diarize and (diarization_provider != "none")
 
     session = db.create_session(
         title=req.title.strip() or Path(req.audio_path).stem,
@@ -323,10 +413,12 @@ def create_transcription_job(req: TranscribeRequest) -> Dict[str, Any]:
             model=requested_model,
             batch_size=batch_size,
             compute_type=settings.compute_type,
-            diarize=req.diarize,
+            diarize=diarize,
             min_speakers=req.min_speakers if req.min_speakers is not None else settings.min_speakers,
             max_speakers=req.max_speakers if req.max_speakers is not None else settings.max_speakers,
             local_speaker_name=settings.local_speaker_name,
+            stt_provider=stt_provider,
+            diarization_provider=diarization_provider,
         )
     )
     return session

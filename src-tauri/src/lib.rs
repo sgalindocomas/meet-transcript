@@ -34,12 +34,32 @@ async fn install_python_backend(
 }
 
 #[tauri::command]
+async fn install_sherpa_dependency(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<SetupStatus, String> {
+    let backend_state = Arc::clone(&state);
+    setup::install_sherpa_dependency(app, backend_state).await
+}
+
+#[tauri::command]
 async fn save_onboarding_prefs(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
     hf_token: Option<String>,
     local_speaker_name: Option<String>,
     onboarding_completed: bool,
-) -> Result<(), String> {
-    setup::save_onboarding_prefs(hf_token, local_speaker_name, onboarding_completed)
+    stt_provider: Option<String>,
+    diarization_provider: Option<String>,
+) -> Result<SetupStatus, String> {
+    setup::save_onboarding_prefs(
+        hf_token,
+        local_speaker_name,
+        onboarding_completed,
+        stt_provider,
+        diarization_provider,
+    )?;
+    setup::get_setup_status(&app, state.current_port()).await
 }
 
 #[tauri::command]
@@ -126,6 +146,7 @@ pub fn run() {
             get_setup_status,
             run_system_diagnostics,
             install_python_backend,
+            install_sherpa_dependency,
             save_onboarding_prefs,
             get_backend_info,
             get_backend_logs,

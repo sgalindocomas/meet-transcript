@@ -238,26 +238,26 @@ class ResilientPipelineAndDiagnosticsTests(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            store = db.TranscriptDB(db_path=db_path)
-            sess = store.create_session(
-                title="Prueba HF",
-                mode="imported",
-                audio_path="test.wav",
-                language="es",
-                model="small",
-            )
-            store.save_transcription_result(
-                sess["id"],
-                segments=[{"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00", "text": "Probando"}],
-                duration_sec=1.2,
-                warning_message="Aviso de prueba de token HF",
-            )
-            detail = store.get_session_detail(sess["id"])
-            self.assertIsNotNone(detail)
-            assert detail is not None
-            self.assertEqual(detail["status"], "done")
-            self.assertEqual(detail["warning_message"], "Aviso de prueba de token HF")
-            self.assertEqual(len(detail["segments"]), 1)
+            with db.TranscriptDB(db_path=db_path) as store:
+                sess = store.create_session(
+                    title="Prueba HF",
+                    mode="imported",
+                    audio_path="test.wav",
+                    language="es",
+                    model="small",
+                )
+                store.save_transcription_result(
+                    sess["id"],
+                    segments=[{"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00", "text": "Probando"}],
+                    duration_sec=1.2,
+                    warning_message="Aviso de prueba de token HF",
+                )
+                detail = store.get_session_detail(sess["id"])
+                self.assertIsNotNone(detail)
+                assert detail is not None
+                self.assertEqual(detail["status"], "done")
+                self.assertEqual(detail["warning_message"], "Aviso de prueba de token HF")
+                self.assertEqual(len(detail["segments"]), 1)
 
     def test_configure_native_runtime_paths_adds_torch_lib(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

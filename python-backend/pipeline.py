@@ -42,6 +42,8 @@ class TranscriptionJob:
     max_speakers: Optional[int] = None
     local_speaker_name: str = "Local"
     move_to_processed_dir: Optional[str] = None
+    stt_provider: str = "whisperx"
+    diarization_provider: str = "sherpa_onnx"
 
 
 class CancelledError(Exception):
@@ -82,6 +84,108 @@ def format_diarization_warning(exc: BaseException) -> str:
         "Falló la separación automática de hablantes (PyAnnote), por lo que se muestra la "
         f"transcripción sin diarización. Detalle: {raw}"
     )
+
+
+def format_sherpa_warning(exc: BaseException) -> str:
+    """Format a user-friendly Spanish explanation when local Sherpa-ONNX diarization fails."""
+    raw = f"{type(exc).__name__}: {exc}".strip()
+    lower = raw.lower()
+
+    if isinstance(exc, (ImportError, ModuleNotFoundError)) or "no module named" in lower or "sherpa_onnx" in lower or "sherpa-onnx" in lower:
+        return (
+            "No se pudo realizar la separación de hablantes (Sherpa-ONNX): "
+            "el paquete 'sherpa-onnx' no está instalado en el entorno Python. "
+            "Instálalo desde Ajustes -> Proveedores de IA o desde el Asistente inicial. "
+            f"Se ha conservado la transcripción sin diarización. ({raw})"
+        )
+
+    if (
+        "urlopen" in lower
+        or "http error" in lower
+        or "urlerror" in lower
+        or "connection" in lower
+        or "timed out" in lower
+        or "timeout" in lower
+        or "ssl" in lower
+        or "download" in lower
+        or "temporary failure in name resolution" in lower
+    ):
+        return (
+            "No se pudieron descargar los modelos locales de Sherpa-ONNX (~34 MB): "
+            "comprueba tu conexión a Internet o pre-descárgalos desde Ajustes -> Proveedores de IA. "
+            f"Se ha conservado la transcripción sin diarización. ({raw})"
+        )
+
+    if isinstance(exc, MemoryError) or "out of memory" in lower:
+        return (
+            "Memoria insuficiente (RAM) durante la separación de hablantes Sherpa-ONNX. "
+            f"Se ha conservado la transcripción completa sin diarización. ({raw})"
+        )
+
+    if "tar" in lower or "bz2" in lower or "onnx" in lower or "model" in lower or "corrupt" in lower or "unsafe" in lower:
+        return (
+            "No se pudieron cargar los modelos locales de Sherpa-ONNX. "
+            "Prueba a volver a descargarlos desde Ajustes -> Proveedores de IA. "
+            f"Se ha conservado la transcripción sin diarización. ({raw})"
+        )
+
+    return (
+        "Falló la separación automática de hablantes (Sherpa-ONNX), por lo que se muestra la "
+        f"transcripción sin diarización. Detalle: {raw}"
+    )
+
+
+def _assign_word_speakers(diarize_df: Any, aligned_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Assign speaker labels from a diarization DataFrame to aligned segments and words."""
+    try:
+        from whisperx.diarize import assign_word_speakers
+
+        return assign_word_speakers(diarize_df, aligned_result)
+    except ImportError:
+        pass
+
+    diar_turns: List[tuple[float, float, str]] = []
+    if hasattr(diarize_df, "iterrows"):
+        for _, row in diarize_df.iterrows():
+            diar_turns.append((float(row["start"]), float(row["end"]), str(row["speaker"])))
+    else:
+        for row in diarize_df or []:
+            diar_turns.append((float(row["start"]), float(row["end"]), str(row["speaker"])))
+
+    if not diar_turns:
+        return aligned_result
+
+    def _best_speaker(start: float, end: float) -> Optional[str]:
+        overlaps: Dict[str, float] = {}
+        for d_start, d_end, spk in diar_turns:
+            ov = min(end, d_end) - max(start, d_start)
+            if ov > 0.0:
+                overlaps[spk] = overlaps.get(spk, 0.0) + ov
+        if overlaps:
+            return max(overlaps.items(), key=lambda kv: kv[1])[0]
+        mid = (start + end) * 0.5
+        nearest = min(
+            diar_turns,
+            key=lambda t: 0.0 if t[0] <= mid <= t[1] else min(abs(mid - t[0]), abs(mid - t[1])),
+        )
+        return nearest[2]
+
+    for seg in aligned_result.get("segments", []):
+        word_counts: Dict[str, int] = {}
+        for word in seg.get("words", []) or []:
+            if "start" in word and "end" in word:
+                spk = _best_speaker(float(word["start"]), float(word["end"]))
+                if spk:
+                    word["speaker"] = spk
+                    word_counts[spk] = word_counts.get(spk, 0) + 1
+        if word_counts:
+            seg["speaker"] = max(word_counts.items(), key=lambda kv: kv[1])[0]
+        elif "start" in seg and "end" in seg:
+            spk = _best_speaker(float(seg["start"]), float(seg["end"]))
+            if spk:
+                seg["speaker"] = spk
+
+    return aligned_result
 
 
 def format_pipeline_error(exc: BaseException) -> str:
@@ -378,10 +482,243 @@ class WhisperXWorker:
                     self._active_job_id = None
                 self._queue.task_done()
 
+    def _run_selected_diarization(
+        self,
+        *,
+        job: TranscriptionJob,
+        settings: "AppSettings",
+        hf_token: str,
+        device: str,
+        audio_array: Any,
+        audio_path: str,
+        aligned_result: Dict[str, Any],
+        base_progress: float,
+        progress_span: float,
+        is_dual_track: bool,
+    ) -> tuple[Dict[str, Any], Optional[str], str]:
+        provider = (
+            "none"
+            if not job.diarize
+            else (job.diarization_provider or getattr(settings, "diarization_provider", "sherpa_onnx") or "sherpa_onnx")
+            .strip()
+            .lower()
+        )
+        if provider == "none" or not aligned_result.get("segments"):
+            return aligned_result, None, provider
+
+        warn_prog = 90.0 if is_dual_track else 94.0
+
+        if provider == "sherpa_onnx":
+            try:
+                self._check_cancelled(job.session_id)
+                from sherpa_diarizer import (
+                    ensure_sherpa_models,
+                    is_sherpa_models_ready,
+                    is_sherpa_package_installed,
+                    run_sherpa_diarization,
+                )
+
+                if not is_sherpa_package_installed():
+                    raise ModuleNotFoundError("No module named 'sherpa_onnx'")
+
+                if not is_sherpa_models_ready():
+                    self._emit_job(
+                        job.session_id,
+                        "processing",
+                        "diarizing",
+                        base_progress,
+                        "Descargando modelos locales Sherpa-ONNX (~34 MB)...",
+                        log_line="Descargando modelos locales Sherpa-ONNX (~34 MB)...",
+                    )
+
+                    def on_dl_prog(_pct: float) -> None:
+                        self._check_cancelled(job.session_id)
+
+                    ensure_sherpa_models(progress_cb=on_dl_prog)
+
+                start_msg = (
+                    "Diarizando participantes remotos (Sherpa-ONNX)..."
+                    if is_dual_track
+                    else "Identificando speakers (Sherpa-ONNX)..."
+                )
+                self._emit_job(
+                    job.session_id,
+                    "processing",
+                    "diarizing",
+                    base_progress,
+                    start_msg,
+                    log_line="Ejecutando diarización local con Sherpa-ONNX...",
+                )
+
+                def on_sherpa_prog(pct: float) -> None:
+                    self._check_cancelled(job.session_id)
+                    scaled = pct * 100.0 if pct <= 1.0 else pct
+                    prog_msg = (
+                        f"Diarizando remotos ({min(100.0, scaled):.0f}%)..."
+                        if is_dual_track
+                        else f"Diarizando speakers ({min(100.0, scaled):.0f}%)..."
+                    )
+                    self._emit_job(
+                        job.session_id,
+                        "processing",
+                        "diarizing",
+                        base_progress + min(1.0, scaled / 100.0) * progress_span,
+                        prog_msg,
+                    )
+
+                diarize_df = run_sherpa_diarization(
+                    audio=audio_array,
+                    min_speakers=job.min_speakers,
+                    max_speakers=job.max_speakers,
+                    threshold=float(getattr(settings, "sherpa_clustering_threshold", 0.5)),
+                    progress_callback=on_sherpa_prog,
+                    cancel_check=lambda: self._check_cancelled(job.session_id),
+                )
+                self._check_cancelled(job.session_id)
+                if diarize_df is None or len(diarize_df) == 0:
+                    return aligned_result, None, provider
+                updated = _assign_word_speakers(diarize_df, aligned_result)
+                return updated, None, provider
+            except CancelledError:
+                raise
+            except Exception as exc:
+                warn = format_sherpa_warning(exc)
+                warn_msg = (
+                    "Aviso: falló Sherpa-ONNX; conservando transcripción sin diarizar remotos"
+                    if is_dual_track
+                    else "Aviso: falló Sherpa-ONNX; guardando transcripción sin diarización"
+                )
+                self._emit_job(
+                    job.session_id,
+                    "processing",
+                    "diarizing",
+                    warn_prog,
+                    warn_msg,
+                    log_line=warn,
+                    warning=warn,
+                )
+                return aligned_result, warn, provider
+
+        if provider == "pyannote":
+            if hf_token:
+                self._check_cancelled(job.session_id)
+                start_msg = (
+                    "Diarizando participantes remotos (PyAnnote)..."
+                    if is_dual_track
+                    else "Identificando speakers (PyAnnote)..."
+                )
+                start_log = (
+                    "Alineación liberada de VRAM. Ejecutando PyAnnote sobre pista del sistema..."
+                    if is_dual_track
+                    else "Alineador liberado de VRAM. Cargando PyAnnote..."
+                )
+                self._emit_job(
+                    job.session_id,
+                    "processing",
+                    "diarizing",
+                    base_progress,
+                    start_msg,
+                    log_line=start_log,
+                )
+
+                def on_diarize_prog(pct: float) -> None:
+                    self._check_cancelled(job.session_id)
+                    scaled = pct * 100.0 if pct <= 1.0 else pct
+                    prog_msg = (
+                        f"Diarizando remotos ({min(100.0, scaled):.0f}%)..."
+                        if is_dual_track
+                        else f"Diarizando speakers ({min(100.0, scaled):.0f}%)..."
+                    )
+                    self._emit_job(
+                        job.session_id,
+                        "processing",
+                        "diarizing",
+                        base_progress + min(1.0, scaled / 100.0) * progress_span,
+                        prog_msg,
+                    )
+
+                try:
+                    from whisperx.diarize import DiarizationPipeline, assign_word_speakers
+
+                    updated, diar_warn = run_diarization_safely(
+                        audio_path=audio_path,
+                        aligned_result=aligned_result,
+                        hf_token=hf_token,
+                        device=device,
+                        min_speakers=job.min_speakers,
+                        max_speakers=job.max_speakers,
+                        progress_callback=on_diarize_prog,
+                        diarization_cls=DiarizationPipeline,
+                        assign_speakers_fn=assign_word_speakers,
+                    )
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    updated, diar_warn = aligned_result, format_diarization_warning(exc)
+
+                self._free_cuda()
+                if diar_warn:
+                    warn_msg = (
+                        "Aviso: falló PyAnnote; conservando transcripción sin diarizar remotos"
+                        if is_dual_track
+                        else "Aviso: falló PyAnnote; guardando transcripción sin diarización"
+                    )
+                    self._emit_job(
+                        job.session_id,
+                        "processing",
+                        "diarizing",
+                        warn_prog,
+                        warn_msg,
+                        log_line=diar_warn,
+                        warning=diar_warn,
+                    )
+                return updated, diar_warn, provider
+
+            if is_dual_track:
+                self._emit_job(
+                    job.session_id,
+                    "processing",
+                    "diarizing",
+                    85.0,
+                    "Sin HF Token: participantes remotos agrupados como SPEAKER_00",
+                    log_line="Aviso: falta HF Token para PyAnnote; se omite diarización multi-hablante.",
+                )
+            else:
+                self._emit_job(
+                    job.session_id,
+                    "processing",
+                    "diarizing",
+                    90.0,
+                    "Sin HF Token: se omite diarización multi-speaker",
+                    log_line="Aviso: falta HF Token para PyAnnote.",
+                )
+            return aligned_result, None, provider
+
+        warn = (
+            f"Proveedor de diarización no soportado: '{provider}'. "
+            "Se conserva la transcripción sin diarización."
+        )
+        self._emit_job(
+            job.session_id,
+            "processing",
+            "diarizing",
+            warn_prog,
+            warn,
+            log_line=warn,
+            warning=warn,
+        )
+        return aligned_result, warn, provider
+
     def _process_job(self, job: TranscriptionJob) -> None:
         from config import load_settings, resolve_hf_token
 
         settings: AppSettings = load_settings()
+        stt_provider = (job.stt_provider or getattr(settings, "stt_provider", "whisperx") or "whisperx").strip().lower()
+        if stt_provider != "whisperx":
+            raise ValueError(
+                f"Proveedor STT no soportado: '{stt_provider}'. Actualmente solo está disponible 'whisperx'."
+            )
+
         hf_token = resolve_hf_token(settings)
         os.environ.setdefault("PYTHONWARNINGS", "ignore")
         configure_native_runtime_paths()
@@ -389,7 +726,6 @@ class WhisperXWorker:
 
         import torch
         import whisperx
-        from whisperx.diarize import DiarizationPipeline, assign_word_speakers
 
         torch_info = probe_torch_cuda()
         _, ram_total_mb, _ = get_memory_info_mb()
@@ -462,6 +798,13 @@ class WhisperXWorker:
             else:
                 raise
         diarization_warning: Optional[str] = None
+        effective_diar_provider = (
+            "none"
+            if not job.diarize
+            else (job.diarization_provider or getattr(settings, "diarization_provider", "sherpa_onnx") or "sherpa_onnx")
+            .strip()
+            .lower()
+        )
 
         is_dual = (
             job.mode == "dual_track"
@@ -592,62 +935,21 @@ class WhisperXWorker:
                         }
                     )
 
-            # Diarize ONLY system track (resilient if HF token fails)
+            # Diarize ONLY system track (resilient if provider fails)
             raw_sys_segments: List[Dict[str, Any]] = []
             if sys_res.get("segments"):
-                if job.diarize and hf_token:
-                    self._check_cancelled(job.session_id)
-                    self._emit_job(
-                        job.session_id,
-                        "processing",
-                        "diarizing",
-                        68.0,
-                        "Diarizando participantes remotos (PyAnnote)...",
-                        log_line="Alineación liberada de VRAM. Ejecutando PyAnnote sobre pista del sistema...",
-                    )
-
-                    def on_diarize_prog(pct: float) -> None:
-                        self._check_cancelled(job.session_id)
-                        scaled = pct * 100.0 if pct <= 1.0 else pct
-                        self._emit_job(
-                            job.session_id,
-                            "processing",
-                            "diarizing",
-                            68.0 + min(1.0, scaled / 100.0) * 26.0,
-                            f"Diarizando remotos ({min(100.0, scaled):.0f}%)...",
-                        )
-
-                    sys_res, diarization_warning = run_diarization_safely(
-                        audio_path=job.system_audio_path,
-                        aligned_result=sys_res,
-                        hf_token=hf_token,
-                        device=device,
-                        min_speakers=job.min_speakers,
-                        max_speakers=job.max_speakers,
-                        progress_callback=on_diarize_prog,
-                        diarization_cls=DiarizationPipeline,
-                        assign_speakers_fn=assign_word_speakers,
-                    )
-                    self._free_cuda()
-                    if diarization_warning:
-                        self._emit_job(
-                            job.session_id,
-                            "processing",
-                            "diarizing",
-                            90.0,
-                            "Aviso: falló PyAnnote; conservando transcripción sin diarizar remotos",
-                            log_line=diarization_warning,
-                            warning=diarization_warning,
-                        )
-                elif job.diarize and not hf_token:
-                    self._emit_job(
-                        job.session_id,
-                        "processing",
-                        "diarizing",
-                        85.0,
-                        "Sin HF Token: participantes remotos agrupados como SPEAKER_00",
-                        log_line="Aviso: falta HF Token para PyAnnote; se omite diarización multi-hablante.",
-                    )
+                sys_res, diarization_warning, effective_diar_provider = self._run_selected_diarization(
+                    job=job,
+                    settings=settings,
+                    hf_token=hf_token,
+                    device=device,
+                    audio_array=sys_audio,
+                    audio_path=job.system_audio_path,
+                    aligned_result=sys_res,
+                    base_progress=68.0,
+                    progress_span=26.0,
+                    is_dual_track=True,
+                )
 
                 for seg in sys_res.get("segments", []):
                     txt = str(seg.get("text", "")).strip()
@@ -754,61 +1056,20 @@ class WhisperXWorker:
                     )
                 self._free_cuda()
 
-            # Diarize (resilient: keep transcription if HF token / PyAnnote fails)
-            if job.diarize and result.get("segments"):
-                if hf_token:
-                    self._check_cancelled(job.session_id)
-                    self._emit_job(
-                        job.session_id,
-                        "processing",
-                        "diarizing",
-                        73.0,
-                        "Identificando speakers (PyAnnote)...",
-                        log_line="Alineador liberado de VRAM. Cargando PyAnnote...",
-                    )
-
-                    def on_diarize_prog(pct: float) -> None:
-                        self._check_cancelled(job.session_id)
-                        scaled = pct * 100.0 if pct <= 1.0 else pct
-                        self._emit_job(
-                            job.session_id,
-                            "processing",
-                            "diarizing",
-                            73.0 + min(1.0, scaled / 100.0) * 23.0,
-                            f"Diarizando speakers ({min(100.0, scaled):.0f}%)...",
-                        )
-
-                    result, diarization_warning = run_diarization_safely(
-                        audio_path=job.audio_path,
-                        aligned_result=result,
-                        hf_token=hf_token,
-                        device=device,
-                        min_speakers=job.min_speakers,
-                        max_speakers=job.max_speakers,
-                        progress_callback=on_diarize_prog,
-                        diarization_cls=DiarizationPipeline,
-                        assign_speakers_fn=assign_word_speakers,
-                    )
-                    self._free_cuda()
-                    if diarization_warning:
-                        self._emit_job(
-                            job.session_id,
-                            "processing",
-                            "diarizing",
-                            94.0,
-                            "Aviso: falló PyAnnote; guardando transcripción sin diarización",
-                            log_line=diarization_warning,
-                            warning=diarization_warning,
-                        )
-                else:
-                    self._emit_job(
-                        job.session_id,
-                        "processing",
-                        "diarizing",
-                        90.0,
-                        "Sin HF Token: se omite diarización multi-speaker",
-                        log_line="Aviso: falta HF Token para PyAnnote.",
-                    )
+            # Diarize (resilient: keep transcription if diarization provider fails)
+            if result.get("segments"):
+                result, diarization_warning, effective_diar_provider = self._run_selected_diarization(
+                    job=job,
+                    settings=settings,
+                    hf_token=hf_token,
+                    device=device,
+                    audio_array=audio,
+                    audio_path=job.audio_path,
+                    aligned_result=result,
+                    base_progress=73.0,
+                    progress_span=23.0,
+                    is_dual_track=False,
+                )
 
             segments_out = build_single_track_segments(
                 result.get("segments", []),
@@ -861,11 +1122,13 @@ class WhisperXWorker:
                         (str(dest), job.session_id),
                     )
 
-        done_msg = (
-            "Transcripción finalizada (sin diarización por error en token/PyAnnote)"
-            if diarization_warning
-            else "Transcripción finalizada"
-        )
+        if diarization_warning:
+            if effective_diar_provider == "sherpa_onnx":
+                done_msg = "Transcripción finalizada (sin diarización por error en Sherpa-ONNX)"
+            else:
+                done_msg = "Transcripción finalizada (sin diarización por error en token/PyAnnote)"
+        else:
+            done_msg = "Transcripción finalizada"
         self._emit_job(
             job.session_id,
             "done",

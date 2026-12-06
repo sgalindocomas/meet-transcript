@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -32,6 +32,7 @@ def _resolve_app_dirs() -> tuple[Path, Path]:
 CONFIG_DIR, DATA_DIR = _resolve_app_dirs()
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 DB_FILE = DATA_DIR / "transcripts.db"
+MODELS_DIR = DATA_DIR / "models"
 
 
 def _default_python_executable() -> str:
@@ -70,6 +71,9 @@ class AppSettings(BaseModel):
     min_speakers: Optional[int] = None
     max_speakers: Optional[int] = None
     onboarding_completed: bool = False
+    stt_provider: Literal["whisperx"] = "whisperx"
+    diarization_provider: Literal["sherpa_onnx", "pyannote", "none"] = "sherpa_onnx"
+    sherpa_clustering_threshold: float = Field(default=0.5, ge=0.1, le=1.5)
 
 
 def ensure_dirs(settings: AppSettings) -> None:
@@ -91,7 +95,22 @@ def load_settings() -> AppSettings:
     if SETTINGS_FILE.exists():
         try:
             raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            settings = AppSettings(**raw)
+            if not isinstance(raw, dict):
+                raise ValueError("settings.json root must be a JSON object")
+            needs_migration = (
+                "diarization_provider" not in raw
+                or raw.get("diarization_provider") is None
+            )
+            clean_raw = {
+                k: v
+                for k, v in raw.items()
+                if not (k == "diarization_provider" and v is None)
+            }
+            settings = AppSettings(**clean_raw)
+            if needs_migration:
+                settings.diarization_provider = (
+                    "pyannote" if resolve_hf_token(settings) else "sherpa_onnx"
+                )
             ensure_dirs(settings)
             return settings
         except Exception:

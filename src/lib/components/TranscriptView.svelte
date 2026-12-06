@@ -74,6 +74,12 @@
 
   const audioUrl = $derived(withApiToken(`${getBaseUrl()}/sessions/${session.id}/audio?track=${audioTrack}`));
 
+  const isHfWarning = $derived(
+    Boolean(
+      session.warning_message && /hugging\s*face|pyannote|token/i.test(session.warning_message),
+    ),
+  );
+
   const filteredSegments = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return session.segments;
@@ -385,8 +391,13 @@
             onclick={onOpenSettings}
             class="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-500"
           >
-            <KeyRound class="h-3.5 w-3.5" />
-            Revisar token HF
+            {#if isHfWarning}
+              <KeyRound class="h-3.5 w-3.5" />
+              Revisar token HF
+            {:else}
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              Ajustes de diarización
+            {/if}
           </button>
         {/if}
       </div>

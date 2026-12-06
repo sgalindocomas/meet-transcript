@@ -25,6 +25,7 @@
     AudioLevelEvent,
     GpuStats,
     JobProgressEvent,
+    OnboardingPrefs,
     SessionDetail,
     SessionSummary,
     SetupStatus,
@@ -56,11 +57,7 @@
   let diagnosticsOpen = $state(false);
   let setupStatus = $state<SetupStatus | null>(null);
   let onboardingOpen = $state(false);
-  let pendingOnboardingPrefs = $state<{
-    hfToken: string;
-    localSpeakerName: string;
-    dontShowAgain: boolean;
-  } | null>(null);
+  let pendingOnboardingPrefs = $state<OnboardingPrefs | null>(null);
   let progressMap = $state<Record<string, JobProgressEvent>>({});
   let logs = $state<string[]>([]);
   let toast = $state<{ msg: string; isError: boolean } | null>(null);
@@ -121,6 +118,8 @@
         hf_token: prefs.hfToken || settings.hf_token,
         local_speaker_name: prefs.localSpeakerName || settings.local_speaker_name,
         onboarding_completed: prefs.dontShowAgain,
+        stt_provider: prefs.sttProvider,
+        diarization_provider: prefs.diarizationProvider,
       });
       await refreshAll();
     }
@@ -151,7 +150,7 @@
               }
               if (jp.status === 'done' && jp.warning) {
                 notify(
-                  'Transcripción completada sin diarización (revisa el aviso de Hugging Face en la sesión)',
+                  'Transcripción completada sin diarización (revisa el aviso en la sesión)',
                   true,
                 );
               } else if (jp.status === 'error') {
@@ -168,6 +167,13 @@
       };
     };
     connectWs();
+  }
+
+  async function reconnectBackend() {
+    activeWs?.close();
+    activeWs = null;
+    backendReady = false;
+    await startBackendAndWs();
   }
 
   async function runBootSequence() {
@@ -436,7 +442,7 @@
       </div>
     {/if}
 
-    {#if backendReady && !hfTokenConfigured}
+    {#if backendReady && settings?.diarization_provider === 'pyannote' && !hfTokenConfigured}
       <div class="flex items-center justify-between border-b border-sky-500/30 bg-sky-500/10 px-5 py-2 text-xs text-sky-200">
         <span>
           Falta configurar tu token de Hugging Face para la diarización PyAnnote (puedes transcribir igualmente sin separación de hablantes).
@@ -576,12 +582,15 @@
   {#if settings}
     <SettingsDialog
       {settings}
+      {setupStatus}
       openModal={settingsOpen}
       onClose={() => (settingsOpen = false)}
       onSaved={(s) => {
         settings = s;
         refreshAll();
       }}
+      onSetupStatusUpdated={(st) => (setupStatus = st)}
+      onBackendRestarted={reconnectBackend}
       onOpenOnboarding={async () => {
         try {
           setupStatus = await tauriSetup.getStatus();
@@ -599,6 +608,9 @@
     <OnboardingWizard
       status={setupStatus}
       open={onboardingOpen}
+      {backendReady}
+      onStatusUpdated={(st) => (setupStatus = st)}
+      onBackendRestarted={reconnectBackend}
       onPythonReady={async () => {
         activeWs?.close();
         activeWs = null;
@@ -608,17 +620,22 @@
         await startBackendAndWs();
       }}
       onComplete={async (prefs) => {
-        await tauriSetup.saveOnboardingPrefs({
+        const updatedStatus = await tauriSetup.saveOnboardingPrefs({
           hfToken: prefs.hfToken || null,
           localSpeakerName: prefs.localSpeakerName || null,
           onboardingCompleted: prefs.dontShowAgain,
+          sttProvider: prefs.sttProvider,
+          diarizationProvider: prefs.diarizationProvider,
         });
+        setupStatus = updatedStatus;
         if (backendReady && settings) {
           const updated = await backendApi.saveSettings({
             ...settings,
             hf_token: prefs.hfToken || settings.hf_token,
             local_speaker_name: prefs.localSpeakerName || settings.local_speaker_name,
             onboarding_completed: prefs.dontShowAgain,
+            stt_provider: prefs.sttProvider,
+            diarization_provider: prefs.diarizationProvider,
           });
           settings = updated;
           await refreshAll();

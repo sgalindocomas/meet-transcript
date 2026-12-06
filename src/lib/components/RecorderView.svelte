@@ -161,9 +161,11 @@
       language: settings.language,
       model: settings.model,
       batch_size: settings.batch_size,
-      diarize: true,
+      diarize: settings.diarization_provider !== 'none',
       min_speakers: settings.min_speakers,
       max_speakers: settings.max_speakers,
+      stt_provider: settings.stt_provider,
+      diarization_provider: settings.diarization_provider,
     });
     onNotify(`Grabación guardada y enviada a WhisperX (${formatDuration(res.duration_sec)})`);
     onJobCreated(job.id);
@@ -236,9 +238,11 @@
         language: settings.language,
         model: settings.model,
         batch_size: settings.batch_size,
-        diarize: true,
+        diarize: settings.diarization_provider !== 'none',
         min_speakers: settings.min_speakers,
         max_speakers: settings.max_speakers,
+        stt_provider: settings.stt_provider,
+        diarization_provider: settings.diarization_provider,
       });
       onNotify(`Archivo "${baseName}" añadido a la cola de WhisperX`);
       onJobCreated(job.id);

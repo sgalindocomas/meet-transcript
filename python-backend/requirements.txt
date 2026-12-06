@@ -6,4 +6,5 @@ imageio-ffmpeg>=0.5.1
 nvidia-ml-py>=12.560.0
 websockets>=13.0
 watchdog>=5.0.0
+sherpa-onnx>=1.10.30
 # whisperx, torch, faster-whisper, and pyannote.audio are provided by the Conda 'whisperx' or .venv environment.

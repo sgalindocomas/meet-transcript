@@ -123,6 +123,60 @@ export interface SessionDetail extends SessionSummary {
   speakers: Speaker[];
 }
 
+export type SttProviderId = 'whisperx';
+export type DiarizationProviderId = 'sherpa_onnx' | 'pyannote' | 'none';
+export type ProviderKind = 'local' | 'cloud' | 'none';
+
+export interface ProviderInfo<TId extends string = string> {
+  id: TId;
+  name: string;
+  kind: ProviderKind;
+  ready: boolean;
+  requires_token: boolean;
+  package_installed?: boolean;
+  models_downloaded?: boolean;
+  token_configured?: boolean;
+}
+
+export interface ProvidersResponse {
+  stt_providers: ProviderInfo<SttProviderId>[];
+  diarization_providers: ProviderInfo<DiarizationProviderId>[];
+  active: {
+    stt_provider: SttProviderId;
+    diarization_provider: DiarizationProviderId;
+    sherpa_clustering_threshold: number;
+  };
+}
+
+export interface SherpaPrepareResponse {
+  ok: boolean;
+  sherpa_ready: boolean;
+  sherpa_models_ready: boolean;
+  segmentation_model: string;
+  embedding_model: string;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  service?: string;
+  pid?: number;
+  watcher_active: boolean;
+  hf_token_configured: boolean;
+  gpu: GpuStats;
+  stt_provider?: SttProviderId;
+  diarization_provider?: DiarizationProviderId;
+  sherpa_ready?: boolean;
+  sherpa_models_ready?: boolean;
+}
+
+export interface OnboardingPrefs {
+  hfToken: string;
+  localSpeakerName: string;
+  dontShowAgain: boolean;
+  sttProvider: SttProviderId;
+  diarizationProvider: DiarizationProviderId;
+}
+
 export interface AppSettings {
   conda_python: string;
   input_dir: string;
@@ -140,6 +194,9 @@ export interface AppSettings {
   txt_include_timestamps: boolean;
   min_speakers: number | null;
   max_speakers: number | null;
+  stt_provider: SttProviderId;
+  diarization_provider: DiarizationProviderId;
+  sherpa_clustering_threshold: number;
   hf_token_configured?: boolean;
   hf_token_detected?: boolean;
   clear_hf_token?: boolean;
@@ -184,6 +241,10 @@ export interface SetupStatus {
   hf_token_present: boolean;
   local_speaker_name: string;
   os: string;
+  sherpa_ready: boolean;
+  sherpa_models_ready: boolean;
+  stt_provider: SttProviderId;
+  diarization_provider: DiarizationProviderId;
   preflight_issues?: DiagnosticCheck[];
 }
 
