@@ -435,10 +435,12 @@ class BackendApiProviderTests(unittest.TestCase):
                 call_fastapi_route(self.app_mod.prepare_sherpa_onnx)
             self.assertEqual(ctx502.exception.status_code, 502)
 
+        seg_path = Path("/m/seg.onnx")
+        emb_path = Path("/m/emb.onnx")
         with mock.patch.object(self.app_mod, "is_sherpa_package_installed", return_value=True), mock.patch.object(
             self.app_mod, "is_sherpa_models_ready", return_value=True
         ), mock.patch.object(
-            self.app_mod, "ensure_sherpa_models", return_value=(Path("/m/seg.onnx"), Path("/m/emb.onnx"))
+            self.app_mod, "ensure_sherpa_models", return_value=(seg_path, emb_path)
         ):
             res = call_fastapi_route(self.app_mod.prepare_sherpa_onnx)
             self.assertEqual(
@@ -447,8 +449,8 @@ class BackendApiProviderTests(unittest.TestCase):
                     "ok": True,
                     "sherpa_ready": True,
                     "sherpa_models_ready": True,
-                    "segmentation_model": "/m/seg.onnx",
-                    "embedding_model": "/m/emb.onnx",
+                    "segmentation_model": str(seg_path),
+                    "embedding_model": str(emb_path),
                 },
             )
 
