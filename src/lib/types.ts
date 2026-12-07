@@ -203,13 +203,28 @@ export interface AppSettings {
   onboarding_completed?: boolean;
 }
 
+export type DiagnosticRepairAction =
+  | 'repair_python'
+  | 'install_sherpa'
+  | 'prepare_sherpa_models'
+  | 'restart_backend'
+  | 'apply_recommended'
+  | 'open_settings'
+  | 'open_onboarding'
+  | 'copy_command'
+  | 'recheck';
+
 export interface DiagnosticCheck {
   id: string;
   category: string;
   title: string;
   status: 'ok' | 'warning' | 'error';
   summary: string;
+  impact?: string | null;
   remediation: string | null;
+  repair_action?: DiagnosticRepairAction | null;
+  repair_label?: string | null;
+  repair_command?: string | null;
 }
 
 export interface SystemDiagnosticsReport {

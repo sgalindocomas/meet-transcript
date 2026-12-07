@@ -5,6 +5,7 @@ import inspect
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -188,6 +189,126 @@ def _assign_word_speakers(diarize_df: Any, aligned_result: Dict[str, Any]) -> Di
     return aligned_result
 
 
+def _ensure_torch_load_compat() -> None:
+    """Allow legacy pyannote/WhisperX checkpoints to load cleanly under PyTorch >= 2.6 weights_only default."""
+    os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    try:
+        import torch
+    except Exception:
+        return
+
+    add_safe_globals = getattr(getattr(torch, "serialization", None), "add_safe_globals", None)
+    if callable(add_safe_globals):
+        safe_types: List[Any] = []
+        for mod_name, attr_names in (
+            ("omegaconf.listconfig", ("ListConfig",)),
+            ("omegaconf.dictconfig", ("DictConfig",)),
+            ("omegaconf.base", ("ContainerMetadata", "Metadata")),
+            ("omegaconf.nodes", ("AnyNode",)),
+            ("torch.torch_version", ("TorchVersion",)),
+            ("pyannote.audio.core.model", ("Introspection",)),
+            ("pyannote.audio.core.task", ("Specifications", "Problem", "Resolution")),
+        ):
+            try:
+                mod = __import__(mod_name, fromlist=list(attr_names))
+                for attr in attr_names:
+                    obj = getattr(mod, attr, None)
+                    if obj is not None:
+                        safe_types.append(obj)
+            except Exception:
+                continue
+        if safe_types:
+            try:
+                add_safe_globals(safe_types)
+            except Exception:
+                pass
+
+    orig_load = getattr(torch, "load", None)
+    if callable(orig_load) and not getattr(orig_load, "_meet_transcript_patched", False):
+        def _compat_torch_load(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("weights_only") is None:
+                kwargs["weights_only"] = False
+            try:
+                return orig_load(*args, **kwargs)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if kwargs.get("weights_only") is True and (
+                    "weights only load failed" in msg or "weightsunpickler" in msg
+                ):
+                    retry_kwargs = dict(kwargs)
+                    retry_kwargs["weights_only"] = False
+                    return orig_load(*args, **retry_kwargs)
+                raise
+
+        _compat_torch_load._meet_transcript_patched = True  # type: ignore[attr-defined]
+        torch.load = _compat_torch_load  # type: ignore[assignment]
+
+
+def _ensure_hf_windows_symlink_compat() -> None:
+    """Prevent WinError 1314 when huggingface_hub tries to create symlinks without Windows Developer Mode."""
+    if sys.platform != "win32":
+        return
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    try:
+        import huggingface_hub.file_download as hf_dl
+    except Exception:
+        return
+
+    if getattr(hf_dl, "_meet_transcript_symlink_patched", False):
+        return
+
+    if callable(getattr(hf_dl, "are_symlinks_supported", None)):
+        def _no_symlinks(_cache_dir: Any = None) -> bool:
+            return False
+
+        hf_dl.are_symlinks_supported = _no_symlinks  # type: ignore[assignment]
+
+    orig_create_symlink = getattr(hf_dl, "_create_symlink", None)
+    if callable(orig_create_symlink):
+        def _safe_create_symlink(src: str, dst: str, new_blob: bool = False) -> None:
+            try:
+                orig_create_symlink(src, dst, new_blob=new_blob)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                abs_src = (
+                    src
+                    if os.path.isabs(src)
+                    else os.path.normpath(os.path.join(os.path.dirname(dst), src))
+                )
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if os.path.lexists(dst):
+                    os.remove(dst)
+                shutil.copy2(abs_src, dst)
+
+        hf_dl._create_symlink = _safe_create_symlink  # type: ignore[assignment]
+
+    hf_dl._meet_transcript_symlink_patched = True  # type: ignore[attr-defined]
+
+
+def _ensure_torchaudio_compat() -> None:
+    """Restore deprecated torchaudio symbols removed in 2.9+ still referenced by pyannote.audio/speechbrain."""
+    try:
+        import torchaudio
+    except Exception:
+        return
+
+    if not hasattr(torchaudio, "AudioMetaData"):
+        @dataclass
+        class _AudioMetaDataShim:
+            sample_rate: int = 0
+            num_frames: int = 0
+            num_channels: int = 0
+            bits_per_sample: int = 0
+            encoding: str = ""
+
+        torchaudio.AudioMetaData = _AudioMetaDataShim  # type: ignore[attr-defined]
+
+    if not hasattr(torchaudio, "list_audio_backends"):
+        torchaudio.list_audio_backends = lambda: ["soundfile"]  # type: ignore[attr-defined]
+
+
 def format_pipeline_error(exc: BaseException) -> str:
     """Translate cryptic runtime exceptions into actionable Spanish diagnostics with technical context."""
     raw = f"{type(exc).__name__}: {exc}".strip()
@@ -215,6 +336,29 @@ def format_pipeline_error(exc: BaseException) -> str:
         )
 
     if (
+        "audiometadata" in lower
+        or "list_audio_backends" in lower
+        or ("torchaudio" in lower and "has no attribute" in lower)
+    ):
+        return (
+            "Incompatibilidad entre torchaudio >= 2.9 y pyannote.audio/WhisperX (API eliminada en torchaudio 2.9+). "
+            "Abre Ajustes -> Diagnóstico del sistema y pulsa 'Reparar entorno Python' para instalar torch/torchaudio 2.8.x compatible.\n"
+            f"Detalle técnico: {raw}"
+        )
+
+    if (
+        "could not import module 'pipeline'" in lower
+        or "torchvision" in lower
+        or "messagelogger@c10" in lower
+    ):
+        return (
+            "Incompatibilidad binaria entre PyTorch (torch) y torchvision en el entorno Python "
+            "(suele ocurrir al mezclar paquetes CPU y CUDA). "
+            "Abre Ajustes -> Abrir asistente inicial y pulsa 'Reparar' para reinstalar conjuntamente torch, torchvision y torchaudio.\n"
+            f"Detalle técnico: {raw}"
+        )
+
+    if (
         "cublas" in lower
         or "cudnn" in lower
         or "winerror 126" in lower
@@ -230,6 +374,17 @@ def format_pipeline_error(exc: BaseException) -> str:
         return (
             "No se pudo decodificar el archivo de audio porque falta FFmpeg o el archivo está dañado. "
             "Abre Ajustes -> Diagnóstico del sistema para comprobar FFmpeg.\n"
+            f"Detalle técnico: {raw}"
+        )
+
+    if (
+        "winerror 1314" in lower
+        or "privilegio requerido" in lower
+        or "required privilege is not held" in lower
+    ):
+        return (
+            "Windows bloqueó la creación de enlaces simbólicos (WinError 1314) en la caché de modelos de Hugging Face. "
+            "Activa el 'Modo de programador' en Windows (Configuración -> Sistema -> Para programadores) o actualiza la app para copiar archivos automáticamente sin symlinks.\n"
             f"Detalle técnico: {raw}"
         )
 
@@ -725,6 +880,9 @@ class WhisperXWorker:
         ensure_ffmpeg_in_path()
 
         import torch
+        _ensure_torch_load_compat()
+        _ensure_hf_windows_symlink_compat()
+        _ensure_torchaudio_compat()
         import whisperx
 
         torch_info = probe_torch_cuda()

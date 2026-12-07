@@ -41,6 +41,13 @@ export async function initBackend(): Promise<BackendInfo> {
   return info;
 }
 
+export async function restartBackend(): Promise<BackendInfo> {
+  const info = await invoke<BackendInfo>('restart_backend');
+  baseUrl = info.url;
+  apiToken = info.api_token ?? null;
+  return info;
+}
+
 export function getBackendLogs(): Promise<string[]> {
   return invoke<string[]>('get_backend_logs');
 }

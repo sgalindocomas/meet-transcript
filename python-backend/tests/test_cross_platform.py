@@ -206,6 +206,91 @@ class ResilientPipelineAndDiagnosticsTests(unittest.TestCase):
             RuntimeError("cuBLAS failed with status CUBLAS_STATUS_NOT_SUPPORTED")
         )
         self.assertIn("float16", cublas_int8)
+        tv_abi = pipeline.format_pipeline_error(
+            ModuleNotFoundError("Could not import module 'Pipeline'. Are this object's requirements defined correctly?")
+        )
+        self.assertIn("torchvision", tv_abi)
+        ta_err = pipeline.format_pipeline_error(
+            AttributeError("module 'torchaudio' has no attribute 'AudioMetaData'")
+        )
+        self.assertIn("torchaudio", ta_err)
+        win1314 = pipeline.format_pipeline_error(
+            OSError("[WinError 1314] El cliente no dispone de un privilegio requerido")
+        )
+        self.assertIn("WinError 1314", win1314)
+
+    def test_ensure_torchaudio_compat_restores_removed_attributes(self) -> None:
+        import types
+
+        fake_ta = types.ModuleType("torchaudio")
+        with mock.patch.dict(sys.modules, {"torchaudio": fake_ta}):
+            pipeline._ensure_torchaudio_compat()
+            self.assertTrue(hasattr(fake_ta, "AudioMetaData"))
+            self.assertTrue(callable(getattr(fake_ta, "list_audio_backends", None)))
+            self.assertEqual(fake_ta.list_audio_backends(), ["soundfile"])
+
+    def test_ensure_torch_load_compat_handles_weights_only_default_and_retry(self) -> None:
+        import types
+
+        calls: list[dict[str, object]] = []
+        fake_torch = types.ModuleType("torch")
+
+        def _fake_load(path: str, **kwargs: object) -> str:
+            calls.append(dict(kwargs))
+            if kwargs.get("weights_only") is True:
+                raise RuntimeError("Weights only load failed: WeightsUnpickler error")
+            return f"loaded:{path}"
+
+        fake_torch.load = _fake_load  # type: ignore[attr-defined]
+        fake_torch.serialization = types.SimpleNamespace(add_safe_globals=lambda _g: None)  # type: ignore[attr-defined]
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            pipeline._ensure_torch_load_compat()
+            # Default call (weights_only omitted) becomes weights_only=False
+            res1 = fake_torch.load("vad.bin")
+            self.assertEqual(res1, "loaded:vad.bin")
+            self.assertEqual(calls[-1]["weights_only"], False)
+
+            # Explicit weights_only=True that hits WeightsUnpickler retries with False
+            res2 = fake_torch.load("pyannote.ckpt", weights_only=True)
+            self.assertEqual(res2, "loaded:pyannote.ckpt")
+            self.assertEqual(calls[-2]["weights_only"], True)
+            self.assertEqual(calls[-1]["weights_only"], False)
+
+    def test_ensure_hf_windows_symlink_compat_falls_back_to_copy_on_winerror_1314(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blobs = root / "blobs"
+            snap = root / "snapshots" / "abc123"
+            blobs.mkdir(parents=True)
+            snap.mkdir(parents=True)
+            blob_file = blobs / "931c77a7"
+            blob_file.write_text('{"ok": true}', encoding="utf-8")
+            dst_file = snap / "preprocessor_config.json"
+
+            fake_hf = types.ModuleType("huggingface_hub")
+            fake_dl = types.ModuleType("huggingface_hub.file_download")
+            fake_dl.are_symlinks_supported = lambda _dir=None: True  # type: ignore[attr-defined]
+
+            def _failing_symlink(_src: str, _dst: str, new_blob: bool = False) -> None:
+                err = OSError("privilege not held")
+                err.winerror = 1314  # type: ignore[attr-defined]
+                raise err
+
+            fake_dl._create_symlink = _failing_symlink  # type: ignore[attr-defined]
+            fake_hf.file_download = fake_dl  # type: ignore[attr-defined]
+
+            with mock.patch.object(pipeline.sys, "platform", "win32"), mock.patch.dict(
+                sys.modules,
+                {"huggingface_hub": fake_hf, "huggingface_hub.file_download": fake_dl},
+            ):
+                pipeline._ensure_hf_windows_symlink_compat()
+                self.assertFalse(fake_dl.are_symlinks_supported(str(root)))
+                fake_dl._create_symlink(str(Path("..") / ".." / "blobs" / "931c77a7"), str(dst_file))
+                self.assertTrue(dst_file.is_file())
+                self.assertEqual(dst_file.read_text(encoding="utf-8"), '{"ok": true}')
 
     def test_db_migrates_legacy_schema_and_stores_warning_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

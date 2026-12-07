@@ -566,6 +566,11 @@
                     <div class="space-y-1">
                       <div class="font-semibold">{issue.title}</div>
                       <p class="text-[11px] leading-relaxed">{issue.summary}</p>
+                      {#if issue.impact}
+                        <p class="text-[11px] leading-relaxed text-slate-300">
+                          <strong>Qué implica:</strong> {issue.impact}
+                        </p>
+                      {/if}
                       {#if issue.remediation}
                         <p class="rounded-lg bg-slate-950/60 p-2 text-[11px] leading-relaxed text-slate-200">
                           <strong>Solución:</strong> {issue.remediation}

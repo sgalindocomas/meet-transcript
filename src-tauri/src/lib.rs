@@ -71,6 +71,16 @@ async fn get_backend_info(
 }
 
 #[tauri::command]
+async fn restart_backend(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<BackendInfo, String> {
+    let state_for_stop = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || state_for_stop.shutdown()).await;
+    ensure_backend_running(&app, &state).await
+}
+
+#[tauri::command]
 fn get_backend_logs(state: State<'_, Arc<BackendState>>) -> Vec<String> {
     state.recent_logs()
 }
@@ -149,6 +159,7 @@ pub fn run() {
             install_sherpa_dependency,
             save_onboarding_prefs,
             get_backend_info,
+            restart_backend,
             get_backend_logs,
             list_audio_devices,
             start_audio_preview,

@@ -21,7 +21,11 @@ pub struct DiagnosticCheck {
     pub title: String,
     pub status: String, // "ok" | "warning" | "error"
     pub summary: String,
+    pub impact: Option<String>,
     pub remediation: Option<String>,
+    pub repair_action: Option<String>, // "repair_python" | "install_sherpa" | "prepare_sherpa_models" | "restart_backend" | "apply_recommended" | "open_settings" | "open_onboarding" | "copy_command" | "recheck"
+    pub repair_label: Option<String>,
+    pub repair_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,14 @@ impl NvidiaGpuProbe {
                 || lower.contains("b200");
         }
         false
+    }
+}
+
+fn torch_package_specs(torch_backend: &str) -> [&'static str; 3] {
+    if torch_backend == "cu130" {
+        ["torch", "torchvision", "torchaudio"]
+    } else {
+        ["torch<2.9", "torchvision<0.24", "torchaudio<2.9"]
     }
 }
 
@@ -436,7 +448,11 @@ fn check_os_runtime_dependencies() -> DiagnosticCheck {
                 title: "Microsoft Visual C++ Redistributable (x64)".to_string(),
                 status: "ok".to_string(),
                 summary: "Librerías nativas VC++ detectadas correctamente en Windows.".to_string(),
+                impact: None,
                 remediation: None,
+                repair_action: None,
+                repair_label: None,
+                repair_command: None,
             }
         } else {
             DiagnosticCheck {
@@ -448,9 +464,16 @@ fn check_os_runtime_dependencies() -> DiagnosticCheck {
                     "Faltan librerías C++ requeridas por PyTorch y WhisperX ({}).",
                     missing.join(", ")
                 ),
-                remediation: Some(
-                    "Descarga e instala Microsoft Visual C++ 2015–2022 Redistributable (x64) desde https://aka.ms/vs/17/release/vc_redist.x64.exe (o ejecuta en PowerShell: winget install Microsoft.VCRedist.2015+.x64) y vuelve a intentarlo.".to_string(),
+                impact: Some(
+                    "PyTorch, WhisperX y sus DLLs nativas (c10.dll, fbgemm.dll) no podrán cargarse y el motor de transcripción no arrancará."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Descarga e instala Microsoft Visual C++ 2015–2022 Redistributable (x64) desde https://aka.ms/vs/17/release/vc_redist.x64.exe o ejecuta en PowerShell el comando winget y pulsa Reevaluar.".to_string(),
+                ),
+                repair_action: Some("copy_command".to_string()),
+                repair_label: Some("Copiar comando winget".to_string()),
+                repair_command: Some("winget install Microsoft.VCRedist.2015+.x64".to_string()),
             }
         }
     }
@@ -470,7 +493,11 @@ fn check_os_runtime_dependencies() -> DiagnosticCheck {
                 title: "Utilidades base de Linux (tar)".to_string(),
                 status: "ok".to_string(),
                 summary: "Utilidad 'tar' disponible para descomprimir entornos portables.".to_string(),
+                impact: None,
                 remediation: None,
+                repair_action: None,
+                repair_label: None,
+                repair_command: None,
             }
         } else {
             DiagnosticCheck {
@@ -479,9 +506,16 @@ fn check_os_runtime_dependencies() -> DiagnosticCheck {
                 title: "Utilidades base de Linux (tar)".to_string(),
                 status: "error".to_string(),
                 summary: "No se encontró el comando 'tar' en el sistema.".to_string(),
-                remediation: Some(
-                    "Instala 'tar' con tu gestor de paquetes (ej: sudo apt install tar o sudo dnf install tar).".to_string(),
+                impact: Some(
+                    "El instalador automático no podrá descomprimir 'uv' ni preparar el entorno Python portátil."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Instala 'tar' con el gestor de paquetes de tu distribución (ej: sudo apt install tar o sudo dnf install tar) y pulsa Reevaluar.".to_string(),
+                ),
+                repair_action: Some("copy_command".to_string()),
+                repair_label: Some("Copiar comando".to_string()),
+                repair_command: Some("sudo dnf install -y tar || sudo apt install -y tar".to_string()),
             }
         }
     }
@@ -494,7 +528,17 @@ fn check_os_runtime_dependencies() -> DiagnosticCheck {
             title: "Sistema operativo".to_string(),
             status: "warning".to_string(),
             summary: format!("SO actual: {}", std::env::consts::OS),
-            remediation: None,
+            impact: Some(
+                "Este sistema operativo no cuenta con soporte completo probado para la captura de audio del sistema; la importación de archivos puede funcionar igualmente."
+                    .to_string(),
+            ),
+            remediation: Some(
+                "Comprueba la captura de audio manualmente en la pestaña Grabar o utiliza la importación directa de archivos de audio/vídeo."
+                    .to_string(),
+            ),
+            repair_action: Some("recheck".to_string()),
+            repair_label: Some("Reevaluar".to_string()),
+            repair_command: None,
         }
     }
 }
@@ -514,7 +558,14 @@ fn check_audio_subsystem() -> DiagnosticCheck {
                     title: "Captura de audio y micrófono".to_string(),
                     status: "warning".to_string(),
                     summary: "El subsistema de audio responde, pero no se detectaron micrófonos ni salidas activas.".to_string(),
+                    impact: Some(
+                        "No podrás grabar reuniones en directo desde la aplicación, aunque sí podrás importar y transcribir archivos de audio/vídeo existentes."
+                            .to_string(),
+                    ),
                     remediation: Some(hint.to_string()),
+                    repair_action: Some("recheck".to_string()),
+                    repair_label: Some("Volver a detectar audio".to_string()),
+                    repair_command: None,
                 }
             } else if devs.mics.is_empty() {
                 DiagnosticCheck {
@@ -526,11 +577,18 @@ fn check_audio_subsystem() -> DiagnosticCheck {
                         "Sin micrófonos detectados ({} salidas de sistema disponibles). Puedes transcribir audio del PC o archivos importados.",
                         devs.monitors.len()
                     ),
+                    impact: Some(
+                        "Podrás grabar el audio del PC (otros participantes) y transcribir archivos importados, pero no se capturará tu propia voz por micrófono."
+                            .to_string(),
+                    ),
                     remediation: Some(if cfg!(target_os = "windows") {
-                        "Conecta un micrófono o habilita el acceso al micrófono en Privacidad de Windows.".to_string()
+                        "Conecta un micrófono o habilita el acceso al micrófono en Configuración de Windows -> Privacidad y seguridad -> Micrófono y pulsa Reevaluar.".to_string()
                     } else {
-                        "Conecta un micrófono o revisa las entradas en la configuración de sonido.".to_string()
+                        "Conecta un micrófono o revisa las entradas en la configuración de sonido de tu escritorio y pulsa Reevaluar.".to_string()
                     }),
+                    repair_action: Some("recheck".to_string()),
+                    repair_label: Some("Volver a detectar audio".to_string()),
+                    repair_command: None,
                 }
             } else {
                 DiagnosticCheck {
@@ -543,7 +601,11 @@ fn check_audio_subsystem() -> DiagnosticCheck {
                         devs.mics.len(),
                         devs.monitors.len()
                     ),
+                    impact: None,
                     remediation: None,
+                    repair_action: None,
+                    repair_label: None,
+                    repair_command: None,
                 }
             }
         }
@@ -553,11 +615,30 @@ fn check_audio_subsystem() -> DiagnosticCheck {
             title: "Captura de audio y micrófono".to_string(),
             status: "error".to_string(),
             summary: err,
+            impact: Some(
+                "La grabación en directo (micrófono y audio del sistema) no funcionará hasta reparar el subsistema de audio; la transcripción de archivos importados seguirá funcionando."
+                    .to_string(),
+            ),
             remediation: Some(if cfg!(target_os = "linux") {
                 "Instala 'pulseaudio-utils' (sudo apt install pulseaudio-utils en Debian/Ubuntu o sudo dnf install pulseaudio-utils en Fedora) y verifica que PipeWire/PulseAudio esté en ejecución.".to_string()
             } else {
-                "Verifica que el servicio Windows Audio esté activo y que ningún programa bloquee el dispositivo en modo exclusivo.".to_string()
+                "Verifica que el servicio Windows Audio esté activo, revisa los permisos de micrófono y asegúrate de que ningún programa bloquee el dispositivo en modo exclusivo.".to_string()
             }),
+            repair_action: Some(if cfg!(target_os = "linux") {
+                "copy_command".to_string()
+            } else {
+                "recheck".to_string()
+            }),
+            repair_label: Some(if cfg!(target_os = "linux") {
+                "Copiar comando".to_string()
+            } else {
+                "Volver a detectar audio".to_string()
+            }),
+            repair_command: if cfg!(target_os = "linux") {
+                Some("sudo dnf install -y pulseaudio-utils || sudo apt install -y pulseaudio-utils".to_string())
+            } else {
+                None
+            },
         },
     }
 }
@@ -574,7 +655,11 @@ fn check_disk_space(has_gpu: bool, python_ready: bool) -> (Option<u64>, Diagnost
                 title: "Espacio libre en disco".to_string(),
                 status: "ok".to_string(),
                 summary: format!("Carpeta de datos: {}", data_dir.display()),
+                impact: None,
                 remediation: None,
+                repair_action: None,
+                repair_label: None,
+                repair_command: None,
             },
         );
     };
@@ -597,9 +682,16 @@ fn check_disk_space(has_gpu: bool, python_ready: bool) -> (Option<u64>, Diagnost
                     data_dir.display(),
                     min_install_mb as f64 / 1024.0
                 ),
-                remediation: Some(
-                    "Libera espacio en el disco principal antes de iniciar la instalación de PyTorch y WhisperX.".to_string(),
+                impact: Some(
+                    "La instalación de PyTorch y WhisperX fallará por falta de espacio libre en disco antes de completarse."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Libera espacio en el disco principal (al menos 5 GB con GPU NVIDIA o 2 GB en CPU) y vuelve a comprobar.".to_string(),
+                ),
+                repair_action: Some("recheck".to_string()),
+                repair_label: Some("Comprobar espacio".to_string()),
+                repair_command: None,
             },
         )
     } else if (!python_ready && mb < min_install_mb) || mb < 1024 {
@@ -615,9 +707,16 @@ fn check_disk_space(has_gpu: bool, python_ready: bool) -> (Option<u64>, Diagnost
                     gb,
                     data_dir.display()
                 ),
-                remediation: Some(
-                    "Se recomienda disponer de al menos 5 GB libres para modelos y grabaciones WAV.".to_string(),
+                impact: Some(
+                    "La descarga de modelos WhisperX (~1–3 GB) o las grabaciones WAV largas podrían quedarse sin espacio durante una reunión."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Libera espacio para disponer de al menos 5 GB libres para modelos de IA y grabaciones WAV temporales.".to_string(),
+                ),
+                repair_action: Some("recheck".to_string()),
+                repair_label: Some("Comprobar espacio".to_string()),
+                repair_command: None,
             },
         )
     } else {
@@ -629,7 +728,11 @@ fn check_disk_space(has_gpu: bool, python_ready: bool) -> (Option<u64>, Diagnost
                 title: "Espacio libre en disco".to_string(),
                 status: "ok".to_string(),
                 summary: format!("{:.1} GB disponibles en {}.", gb, data_dir.display()),
+                impact: None,
                 remediation: None,
+                repair_action: None,
+                repair_label: None,
+                repair_command: None,
             },
         )
     }
@@ -662,9 +765,16 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
                         "{} ({}{}) detectada con driver {}. Las gráficas RTX serie 50 / Blackwell requieren driver >= {} para CUDA 12.8+.",
                         name, vram_txt, cap_txt, drv, min_blackwell
                     ),
-                    remediation: Some(
-                        "Actualiza el controlador Game Ready o Studio de NVIDIA desde nvidia.com/drivers para activar aceleración CUDA en arquitectura Blackwell.".to_string(),
+                    impact: Some(
+                        "Tu GPU Blackwell no podrá activar CUDA 12.8+ con este controlador antiguo y las transcripciones se ejecutarán en CPU (mucho más lentas)."
+                            .to_string(),
                     ),
+                    remediation: Some(
+                        "Actualiza el controlador Game Ready o Studio de NVIDIA desde nvidia.com/drivers, reinicia el equipo y pulsa Reevaluar para activar CUDA.".to_string(),
+                    ),
+                    repair_action: Some("recheck".to_string()),
+                    repair_label: Some("Reevaluar GPU".to_string()),
+                    repair_command: None,
                 };
             }
             if major < min_cu12 {
@@ -677,9 +787,16 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
                         "{} ({}{}) detectada con driver antiguo ({}). PyTorch con CUDA 12 requiere driver >= {}.",
                         name, vram_txt, cap_txt, drv, min_cu12
                     ),
-                    remediation: Some(
-                        "Actualiza el controlador oficial de NVIDIA para aprovechar aceleración CUDA completa; de lo contrario se usará una versión compatible anterior o CPU.".to_string(),
+                    impact: Some(
+                        "No se podrá aprovechar CUDA 12 moderno; el motor usará CUDA 11.8 o modo CPU con menor velocidad de transcripción."
+                            .to_string(),
                     ),
+                    remediation: Some(
+                        "Actualiza el controlador oficial de NVIDIA desde nvidia.com/drivers y pulsa Reevaluar para activar aceleración CUDA completa.".to_string(),
+                    ),
+                    repair_action: Some("recheck".to_string()),
+                    repair_label: Some("Reevaluar GPU".to_string()),
+                    repair_command: None,
                 };
             }
         }
@@ -690,7 +807,11 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
             title: "GPU NVIDIA y controlador".to_string(),
             status: "ok".to_string(),
             summary: format!("{} ({}{}) · Driver NVIDIA {}", name, vram_txt, cap_txt, drv),
+            impact: None,
             remediation: None,
+            repair_action: None,
+            repair_label: None,
+            repair_command: None,
         }
     } else {
         DiagnosticCheck {
@@ -699,9 +820,16 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
             title: "Aceleración por hardware".to_string(),
             status: "warning".to_string(),
             summary: "No se detectó GPU NVIDIA compatible con CUDA. Se utilizará modo CPU (int8).".to_string(),
-            remediation: Some(
-                "En modo CPU la transcripción funciona 100 % en local pero más lenta; usa el modelo 'small' o 'medium'.".to_string(),
+            impact: Some(
+                "La transcripción funcionará 100 % en local usando la CPU, pero tardará más tiempo que con una GPU NVIDIA (especialmente con modelos grandes)."
+                    .to_string(),
             ),
+            remediation: Some(
+                "Aplica el perfil recomendado para CPU (modelo 'small' o 'medium' con precisión int8). Si tienes una GPU NVIDIA instalada, comprueba que los drivers oficiales estén activos.".to_string(),
+            ),
+            repair_action: Some("apply_recommended".to_string()),
+            repair_label: Some("Aplicar perfil CPU recomendado".to_string()),
+            repair_command: None,
         }
     }
 }
@@ -716,11 +844,19 @@ struct InstalledRuntimeCheck {
 }
 
 const DETAILED_ENV_PROBE_SCRIPT: &str = concat!(
-    "import sys, fastapi, uvicorn, whisperx, torch; import hardware; ",
-    "f=hardware.find_ffmpeg(); ",
-    "cv=getattr(torch.version,'cuda',None); ",
-    "ca=bool(torch.cuda.is_available()); ",
-    "ko=False; ke='';\n",
+    "import ctypes, importlib.util, sys\n",
+    "if sys.platform == 'win32':\n",
+    "    ctypes.windll.kernel32.SetErrorMode(3)\n",
+    "import fastapi, uvicorn, whisperx, torch, hardware\n",
+    "if importlib.util.find_spec('torchvision') is not None:\n",
+    "    import torchvision\n",
+    "if importlib.util.find_spec('torchaudio') is not None:\n",
+    "    import torchaudio\n",
+    "from transformers import Pipeline\n",
+    "f=hardware.find_ffmpeg()\n",
+    "cv=getattr(torch.version,'cuda',None)\n",
+    "ca=bool(torch.cuda.is_available())\n",
+    "ko=False; ke=''\n",
     "if ca:\n",
     "    try:\n",
     "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
@@ -730,10 +866,18 @@ const DETAILED_ENV_PROBE_SCRIPT: &str = concat!(
 );
 
 const INSTALLED_RUNTIME_PROBE_SCRIPT: &str = concat!(
-    "import fastapi, uvicorn, whisperx, torch; ",
-    "cv=getattr(torch.version,'cuda',None) or ''; ",
-    "ca=bool(torch.cuda.is_available()); ",
-    "ko=False; ke='';\n",
+    "import ctypes, importlib.util, sys\n",
+    "if sys.platform == 'win32':\n",
+    "    ctypes.windll.kernel32.SetErrorMode(3)\n",
+    "import fastapi, uvicorn, whisperx, torch\n",
+    "if importlib.util.find_spec('torchvision') is not None:\n",
+    "    import torchvision\n",
+    "if importlib.util.find_spec('torchaudio') is not None:\n",
+    "    import torchaudio\n",
+    "from transformers import Pipeline\n",
+    "cv=getattr(torch.version,'cuda',None) or ''\n",
+    "ca=bool(torch.cuda.is_available())\n",
+    "ko=False; ke=''\n",
     "if ca:\n",
     "    try:\n",
     "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
@@ -839,6 +983,18 @@ fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, S
 
 fn classify_install_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
+    if lower.contains("audiometadata")
+        || lower.contains("list_audio_backends")
+        || (lower.contains("torchaudio") && lower.contains("has no attribute"))
+    {
+        return "\n\nCausa detectada: Versión incompatible de torchaudio (>= 2.9) con pyannote.audio/WhisperX.\nSolución: Pulsa 'Reparar entorno Python' en el Diagnóstico para instalar torch<2.9 y torchaudio<2.9.".to_string();
+    }
+    if lower.contains("torchvision")
+        || lower.contains("messagelogger@c10")
+        || lower.contains("could not import module 'pipeline'")
+    {
+        return "\n\nCausa detectada: Desajuste de versión/ABI entre PyTorch (torch) y torchvision (p. ej. mezcla de builds CPU y CUDA).\nSolución: Pulsa 'Reparar' en el Asistente inicial para reinstalar conjuntamente torch, torchvision y torchaudio desde el mismo canal CUDA.".to_string();
+    }
     if lower.contains("winerror 126")
         || lower.contains("dll load failed")
         || lower.contains("vcruntime140")
@@ -1051,10 +1207,17 @@ fn build_diarization_diagnostic_check(
                         "STT: {} · Diarización: Sherpa-ONNX (Local). Falta instalar el entorno Python/WhisperX base.",
                         stt_label
                     ),
-                    remediation: Some(
-                        "Abre el Asistente inicial y pulsa 'Instalar motor WhisperX' antes de instalar Sherpa-ONNX."
+                    impact: Some(
+                        "Sin el entorno Python/WhisperX base no funcionarán ni la transcripción ni la separación local de hablantes."
                             .to_string(),
                     ),
+                    remediation: Some(
+                        "Pulsa 'Instalar motor WhisperX' para instalar automáticamente el entorno base junto con Sherpa-ONNX."
+                            .to_string(),
+                    ),
+                    repair_action: Some("repair_python".to_string()),
+                    repair_label: Some("Instalar motor WhisperX".to_string()),
+                    repair_command: None,
                 }
             } else if !sherpa_ready {
                 DiagnosticCheck {
@@ -1066,10 +1229,17 @@ fn build_diarization_diagnostic_check(
                         "STT: {} · Diarización: Sherpa-ONNX (Local). El paquete Python sherpa-onnx aún no está instalado.",
                         stt_label
                     ),
-                    remediation: Some(
-                        "Instala el complemento Sherpa-ONNX desde Ajustes o el Asistente inicial (sin reinstalar PyTorch)."
+                    impact: Some(
+                        "Podrás transcribir audio con normalidad, pero no se identificarán ni separarán los hablantes en local hasta instalar sherpa-onnx."
                             .to_string(),
                     ),
+                    remediation: Some(
+                        "Pulsa 'Instalar Sherpa-ONNX' para añadir solo este complemento ligero en tu entorno Python (sin reinstalar PyTorch)."
+                            .to_string(),
+                    ),
+                    repair_action: Some("install_sherpa".to_string()),
+                    repair_label: Some("Instalar Sherpa-ONNX".to_string()),
+                    repair_command: None,
                 }
             } else if !sherpa_models_ready {
                 DiagnosticCheck {
@@ -1078,13 +1248,20 @@ fn build_diarization_diagnostic_check(
                     title: "Proveedores IA activos (STT y Diarización)".to_string(),
                     status: "warning".to_string(),
                     summary: format!(
-                        "STT: {} · Diarización: Sherpa-ONNX (Local). Paquete listo; los modelos ONNX locales (~34 MB) se descargarán automáticamente al usarlos o desde Ajustes.",
+                        "STT: {} · Diarización: Sherpa-ONNX (Local). Paquete listo; los modelos ONNX locales (~34 MB) aún no están descargados.",
                         stt_label
                     ),
-                    remediation: Some(
-                        "Puedes pre-descargar los modelos locales de Sherpa-ONNX desde Ajustes -> Proveedores IA."
+                    impact: Some(
+                        "La primera transcripción con diarización descargará ~34 MB desde Internet; si trabajas sin conexión, la separación de hablantes no estará disponible."
                             .to_string(),
                     ),
+                    remediation: Some(
+                        "Pulsa 'Descargar modelos ahora' para guardar los modelos ONNX en local y dejar la diarización lista 100 % offline."
+                            .to_string(),
+                    ),
+                    repair_action: Some("prepare_sherpa_models".to_string()),
+                    repair_label: Some("Descargar modelos (~34 MB)".to_string()),
+                    repair_command: None,
                 }
             } else {
                 DiagnosticCheck {
@@ -1096,7 +1273,11 @@ fn build_diarization_diagnostic_check(
                         "STT: {} · Diarización: Sherpa-ONNX (Local). Paquete y modelos ONNX listos para uso offline.",
                         stt_label
                     ),
+                    impact: None,
                     remediation: None,
+                    repair_action: None,
+                    repair_label: None,
+                    repair_command: None,
                 }
             }
         }
@@ -1111,7 +1292,11 @@ fn build_diarization_diagnostic_check(
                         "STT: {} · Diarización: PyAnnote (Hugging Face). Token de Hugging Face configurado.",
                         stt_label
                     ),
+                    impact: None,
                     remediation: None,
+                    repair_action: None,
+                    repair_label: None,
+                    repair_command: None,
                 }
             } else {
                 DiagnosticCheck {
@@ -1123,10 +1308,17 @@ fn build_diarization_diagnostic_check(
                         "STT: {} · Diarización: PyAnnote (Hugging Face). Falta configurar el token HF_TOKEN para identificar hablantes.",
                         stt_label
                     ),
-                    remediation: Some(
-                        "Añade tu token de Hugging Face en Ajustes o cambia el proveedor de diarización a Sherpa-ONNX (Local)."
+                    impact: Some(
+                        "Las transcripciones se completarán con normalidad, pero todos los segmentos aparecerán sin separación automática de hablantes."
                             .to_string(),
                     ),
+                    remediation: Some(
+                        "Abre Ajustes para introducir tu token de Hugging Face (con acceso a PyAnnote) o cambia a Sherpa-ONNX (Local), que funciona sin token ni cuenta."
+                            .to_string(),
+                    ),
+                    repair_action: Some("open_settings".to_string()),
+                    repair_label: Some("Configurar en Ajustes".to_string()),
+                    repair_command: None,
                 }
             }
         }
@@ -1139,7 +1331,11 @@ fn build_diarization_diagnostic_check(
                 "STT: {} · Diarización: Sin diarización (desactivada).",
                 stt_label
             ),
+            impact: None,
             remediation: None,
+            repair_action: None,
+            repair_label: None,
+            repair_command: None,
         },
     }
 }
@@ -1290,7 +1486,7 @@ pub async fn run_system_diagnostics(
         false
     };
 
-    let (checks, python_path, backend_dir, disk_logs) = tokio::task::spawn_blocking(move || {
+    let (checks, python_path, py_fast_ok, backend_dir, disk_logs) = tokio::task::spawn_blocking(move || {
         let mut checks = Vec::new();
         let backend_dir = resolve_backend_dir(&app_clone);
 
@@ -1320,7 +1516,11 @@ pub async fn run_system_diagnostics(
                 title: "Archivos del servidor local (python-backend)".to_string(),
                 status: "ok".to_string(),
                 summary: format!("Ubicados en {}", backend_dir.display()),
+                impact: None,
                 remediation: None,
+                repair_action: None,
+                repair_label: None,
+                repair_command: None,
             });
         } else {
             checks.push(DiagnosticCheck {
@@ -1329,9 +1529,16 @@ pub async fn run_system_diagnostics(
                 title: "Archivos del servidor local (python-backend)".to_string(),
                 status: "error".to_string(),
                 summary: format!("No se encontró app.py en {}", backend_dir.display()),
-                remediation: Some(
-                    "Reinstala el paquete oficial de Meet Transcript (.exe/.msi/.deb/.rpm/.AppImage).".to_string(),
+                impact: Some(
+                    "La aplicación no puede arrancar el servidor local porque faltan archivos internos del instalador."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Descarga y reinstala el paquete oficial de Meet Transcript (.exe/.msi/.deb/.rpm/.AppImage) para restaurar los archivos internos.".to_string(),
+                ),
+                repair_action: Some("recheck".to_string()),
+                repair_label: Some("Volver a comprobar".to_string()),
+                repair_command: None,
             });
         }
 
@@ -1341,21 +1548,41 @@ pub async fn run_system_diagnostics(
                 Ok(info) => {
                     let has_cuda = info.contains("cuda=True") && info.contains("kernel=True");
                     let has_ffmpeg = info.contains("ffmpeg=True");
+                    let cuda_missing = gpu.name.is_some() && !has_cuda;
                     checks.push(DiagnosticCheck {
                         id: "python_env".to_string(),
                         category: "Motor IA".to_string(),
                         title: "Entorno Python, PyTorch y WhisperX".to_string(),
-                        status: if gpu.name.is_some() && !has_cuda {
+                        status: if cuda_missing {
                             "warning".to_string()
                         } else {
                             "ok".to_string()
                         },
                         summary: format!("Intérprete válido ({}) -> {}", py_candidate, info),
-                        remediation: if gpu.name.is_some() && !has_cuda {
-                            Some("Tienes una GPU NVIDIA detectada, pero PyTorch no tiene kernels CUDA compatibles activos (p. ej. versión CPU o arquitectura sm_120 en CUDA antiguo). Abre Ajustes -> Abrir asistente inicial y pulsa 'Reparar e instalar soporte CUDA'.".to_string())
+                        impact: if cuda_missing {
+                            Some(
+                                "Tienes una GPU NVIDIA disponible, pero PyTorch no está ejecutando kernels CUDA; las transcripciones funcionarán en CPU (mucho más lentas)."
+                                    .to_string(),
+                            )
                         } else {
                             None
                         },
+                        remediation: if cuda_missing {
+                            Some("Pulsa 'Reparar soporte CUDA' para reinstalar conjuntamente PyTorch, TorchVision y TorchAudio desde el canal CUDA compatible con tu GPU.".to_string())
+                        } else {
+                            None
+                        },
+                        repair_action: if cuda_missing {
+                            Some("repair_python".to_string())
+                        } else {
+                            None
+                        },
+                        repair_label: if cuda_missing {
+                            Some("Reparar soporte CUDA".to_string())
+                        } else {
+                            None
+                        },
+                        repair_command: None,
                     });
                     checks.push(DiagnosticCheck {
                         id: "ffmpeg".to_string(),
@@ -1367,11 +1594,30 @@ pub async fn run_system_diagnostics(
                         } else {
                             "No se encontró FFmpeg en PATH ni en imageio-ffmpeg.".to_string()
                         },
+                        impact: if has_ffmpeg {
+                            None
+                        } else {
+                            Some(
+                                "Sin FFmpeg no es posible decodificar archivos de audio/vídeo (.mp3, .m4a, .mp4, .wav) y las transcripciones fallarán."
+                                    .to_string(),
+                            )
+                        },
                         remediation: if has_ffmpeg {
                             None
                         } else {
-                            Some("Ejecuta el Asistente inicial para instalar imageio-ffmpeg o instala ffmpeg en tu sistema.".to_string())
+                            Some("Pulsa 'Reparar FFmpeg' para instalar imageio-ffmpeg en el entorno Python aislado, o instala ffmpeg en tu sistema.".to_string())
                         },
+                        repair_action: if has_ffmpeg {
+                            None
+                        } else {
+                            Some("repair_python".to_string())
+                        },
+                        repair_label: if has_ffmpeg {
+                            None
+                        } else {
+                            Some("Reparar FFmpeg".to_string())
+                        },
+                        repair_command: None,
                     });
                 }
                 Err(err) => {
@@ -1382,11 +1628,18 @@ pub async fn run_system_diagnostics(
                         title: "Entorno Python, PyTorch y WhisperX".to_string(),
                         status: "error".to_string(),
                         summary: format!("Fallo importando módulos en {}: {}", py_candidate, err),
+                        impact: Some(
+                            "El motor de transcripción no podrá ejecutar trabajos ni cargar modelos debido a paquetes dañados, DLLs faltantes o incompatibilidad entre PyTorch y torchvision."
+                                .to_string(),
+                        ),
                         remediation: Some(if !hint.is_empty() {
                             hint.trim().to_string()
                         } else {
-                            "Abre el Asistente inicial para reinstalar o reparar el motor WhisperX.".to_string()
+                            "Pulsa 'Reparar entorno Python' para reinstalar de forma limpia PyTorch, TorchVision, TorchAudio y WhisperX.".to_string()
                         }),
+                        repair_action: Some("repair_python".to_string()),
+                        repair_label: Some("Reparar entorno Python".to_string()),
+                        repair_command: None,
                     });
                 }
             }
@@ -1400,9 +1653,16 @@ pub async fn run_system_diagnostics(
                     "Todavía no hay un entorno Python con WhisperX listo (candidato probado: {}).",
                     py_candidate
                 ),
-                remediation: Some(
-                    "Abre el Asistente de configuración inicial y pulsa 'Instalar motor WhisperX'.".to_string(),
+                impact: Some(
+                    "No podrás transcribir grabaciones ni archivos importados hasta instalar el entorno Python con WhisperX."
+                        .to_string(),
                 ),
+                remediation: Some(
+                    "Pulsa 'Instalar motor WhisperX' para crear automáticamente el entorno Python 3.11 aislado con PyTorch, WhisperX y FFmpeg.".to_string(),
+                ),
+                repair_action: Some("repair_python".to_string()),
+                repair_label: Some("Instalar motor WhisperX".to_string()),
+                repair_command: None,
             });
         }
 
@@ -1435,7 +1695,7 @@ pub async fn run_system_diagnostics(
             })
             .unwrap_or_default();
 
-        (checks, Some(py_candidate), backend_dir, log_file_lines)
+        (checks, Some(py_candidate), py_fast_ok, backend_dir, log_file_lines)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1448,18 +1708,43 @@ pub async fn run_system_diagnostics(
         status: if backend_reachable {
             "ok".to_string()
         } else {
-            "warning".to_string()
+            "error".to_string()
         },
         summary: if backend_reachable {
             format!("Conectado y respondiendo en {}/health", backend_url)
         } else {
             format!("El servidor aún no está respondiendo en {}/health", backend_url)
         },
-        remediation: if backend_reachable {
+        impact: if backend_reachable {
             None
         } else {
-            Some("Si el entorno Python ya está instalado, pulsa 'Reintentar inicio' y revisa los logs inferiores.".to_string())
+            Some(
+                "La interfaz no puede comunicarse con el motor local, por lo que no se pueden iniciar transcripciones ni consultar sesiones hasta que el servidor arranque."
+                    .to_string(),
+            )
         },
+        remediation: if backend_reachable {
+            None
+        } else if py_fast_ok {
+            Some("Pulsa 'Reiniciar servidor local' para relanzar FastAPI/Uvicorn. Si vuelve a fallar, revisa los logs inferiores o repara el entorno Python.".to_string())
+        } else {
+            Some("Instala primero el motor Python/WhisperX; el servidor local arrancará automáticamente al terminar.".to_string())
+        },
+        repair_action: if backend_reachable {
+            None
+        } else if py_fast_ok {
+            Some("restart_backend".to_string())
+        } else {
+            Some("repair_python".to_string())
+        },
+        repair_label: if backend_reachable {
+            None
+        } else if py_fast_ok {
+            Some("Reiniciar servidor local".to_string())
+        } else {
+            Some("Instalar motor WhisperX".to_string())
+        },
+        repair_command: None,
     });
 
     let logs_out = if !recent_logs.is_empty() {
@@ -1898,19 +2183,21 @@ pub async fn install_python_backend(
         let venv_python = managed_venv_python();
         let venv_py_str = venv_python.to_string_lossy().to_string();
 
-        // Check if existing venv has CPU-only or incompatible CUDA torch so we force replacing torch wheels
-        let existing_cuda_ok = has_cuda
-            && venv_python.exists()
-            && is_python_cuda_ready_for_gpu(&venv_py_str, &gpu);
+        // Check if existing venv has healthy PyTorch + TorchVision + Transformers + CUDA runtime
+        // so we force reinstalling the PyTorch trio whenever any wheel or ABI is broken/mismatched.
+        let existing_runtime_healthy = venv_python.exists()
+            && (!has_cuda || is_python_cuda_ready_for_gpu(&venv_py_str, &gpu))
+            && verify_installed_runtime(&venv_py_str)
+                .map(|rt| !has_cuda || (rt.cuda_available && rt.cuda_kernel_ok))
+                .unwrap_or(false);
 
-        // 3. Install PyTorch + TorchAudio + WhisperX + backend requirements in a unified resolution pass
+        // 3. Install PyTorch + TorchVision + TorchAudio + WhisperX + backend requirements in a unified resolution pass
         // with automatic fallback across compatible CUDA channels if a channel fails resolution or GPU kernel verification.
         let mut last_error: Option<String> = None;
         let mut verified_runtime: Option<InstalledRuntimeCheck> = None;
 
         for (idx, &torch_backend) in backend_candidates.iter().enumerate() {
-            let force_reinstall_torch =
-                idx > 0 || (torch_backend != "cpu" && !existing_cuda_ok);
+            let force_reinstall_torch = idx > 0 || !existing_runtime_healthy;
 
             let install_title = if torch_backend == "cpu" {
                 "Instalando PyTorch (CPU) y WhisperX".to_string()
@@ -1927,7 +2214,7 @@ pub async fn install_python_backend(
                 "Instalando PyTorch optimizado para CPU, WhisperX, PyAnnote (diarización), FastAPI y FFmpeg embebido.".to_string()
             } else {
                 format!(
-                    "Resolviendo conjuntamente PyTorch + TorchAudio ({}) con la versión exacta requerida por WhisperX, PyAnnote y FFmpeg embebido.",
+                    "Resolviendo conjuntamente PyTorch + TorchVision + TorchAudio ({}) con la versión exacta requerida por WhisperX, PyAnnote y FFmpeg embebido.",
                     torch_backend
                 )
             };
@@ -1940,14 +2227,17 @@ pub async fn install_python_backend(
                 format!("--torch-backend={}", torch_backend),
             ];
             if force_reinstall_torch {
-                for pkg in ["torch", "torchaudio", "torchvision"] {
+                for pkg in ["torch", "torchvision", "torchaudio"] {
                     pip_args.push("--reinstall-package".to_string());
                     pip_args.push(pkg.to_string());
                 }
             }
+            let [torch_spec, torchvision_spec, torchaudio_spec] =
+                torch_package_specs(torch_backend);
             pip_args.extend([
-                "torch".to_string(),
-                "torchaudio".to_string(),
+                torch_spec.to_string(),
+                torchvision_spec.to_string(),
+                torchaudio_spec.to_string(),
                 "whisperx".to_string(),
                 "-r".to_string(),
                 req_path.to_string_lossy().to_string(),
@@ -1960,13 +2250,16 @@ pub async fn install_python_backend(
                 &install_title,
                 &install_exp,
                 Some(format!(
-                    "uv pip install --torch-backend={} {}torch torchaudio whisperx -r requirements.txt",
+                    "uv pip install --torch-backend={} {}{} {} {} whisperx -r requirements.txt",
                     torch_backend,
                     if force_reinstall_torch {
-                        "--reinstall-package torch/torchaudio/torchvision "
+                        "--reinstall-package torch/torchvision/torchaudio "
                     } else {
                         ""
-                    }
+                    },
+                    torch_spec,
+                    torchvision_spec,
+                    torchaudio_spec
                 )),
             );
 
@@ -2763,7 +3056,9 @@ mod tests {
         );
         assert_eq!(no_py.id, "providers_diarization");
         assert_eq!(no_py.status, "error");
+        assert!(no_py.impact.is_some());
         assert!(no_py.remediation.is_some());
+        assert_eq!(no_py.repair_action.as_deref(), Some("repair_python"));
 
         let no_pkg = build_diarization_diagnostic_check(
             "whisperx",
@@ -2774,6 +3069,8 @@ mod tests {
             false,
         );
         assert_eq!(no_pkg.status, "warning");
+        assert!(no_pkg.impact.is_some());
+        assert_eq!(no_pkg.repair_action.as_deref(), Some("install_sherpa"));
         assert!(no_pkg.summary.contains("sherpa-onnx"));
 
         let no_models = build_diarization_diagnostic_check(
@@ -2785,6 +3082,11 @@ mod tests {
             false,
         );
         assert_eq!(no_models.status, "warning");
+        assert!(no_models.impact.is_some());
+        assert_eq!(
+            no_models.repair_action.as_deref(),
+            Some("prepare_sherpa_models")
+        );
         assert!(no_models.summary.contains("modelos ONNX"));
 
         let sherpa_ok = build_diarization_diagnostic_check(
@@ -2796,7 +3098,9 @@ mod tests {
             false,
         );
         assert_eq!(sherpa_ok.status, "ok");
+        assert!(sherpa_ok.impact.is_none());
         assert!(sherpa_ok.remediation.is_none());
+        assert!(sherpa_ok.repair_action.is_none());
 
         let pyannote_no_tok = build_diarization_diagnostic_check(
             "whisperx",
@@ -2807,6 +3111,8 @@ mod tests {
             false,
         );
         assert_eq!(pyannote_no_tok.status, "warning");
+        assert!(pyannote_no_tok.impact.is_some());
+        assert_eq!(pyannote_no_tok.repair_action.as_deref(), Some("open_settings"));
 
         let pyannote_ok = build_diarization_diagnostic_check(
             "whisperx",
@@ -2823,6 +3129,13 @@ mod tests {
             build_diarization_diagnostic_check("whisperx", "none", true, false, false, false);
         assert_eq!(none_ok.status, "ok");
         assert!(none_ok.summary.contains("Sin diarización"));
+
+        // Non-OK GPU probes also provide impact, remediation, and repair_action
+        let no_gpu = check_gpu_probe(&NvidiaGpuProbe::default());
+        assert_eq!(no_gpu.status, "warning");
+        assert!(no_gpu.impact.is_some());
+        assert!(no_gpu.remediation.is_some());
+        assert_eq!(no_gpu.repair_action.as_deref(), Some("apply_recommended"));
     }
 
     #[test]
@@ -2830,6 +3143,29 @@ mod tests {
         for script in [DETAILED_ENV_PROBE_SCRIPT, INSTALLED_RUNTIME_PROBE_SCRIPT] {
             assert!(script.contains(".sum().item()"));
             assert!(!script.contains("(t+1).item()"));
+            assert!(script.contains("import torchvision"));
+            assert!(script.contains("import torchaudio"));
+            assert!(script.contains("from transformers import Pipeline"));
+            assert!(script.contains("SetErrorMode(3)"));
         }
+
+        let tv_hint = classify_install_error(
+            "ModuleNotFoundError: Could not import module 'Pipeline'. Are this object's requirements defined correctly?",
+        );
+        assert!(tv_hint.contains("torchvision"));
+
+        let ta_hint = classify_install_error(
+            "AttributeError: module 'torchaudio' has no attribute 'AudioMetaData'",
+        );
+        assert!(ta_hint.contains("torchaudio"));
+
+        assert_eq!(
+            torch_package_specs("cu128"),
+            ["torch<2.9", "torchvision<0.24", "torchaudio<2.9"]
+        );
+        assert_eq!(
+            torch_package_specs("cu130"),
+            ["torch", "torchvision", "torchaudio"]
+        );
     }
 }

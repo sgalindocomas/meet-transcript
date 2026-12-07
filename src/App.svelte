@@ -15,6 +15,7 @@
     getBackendLogs,
     getBaseUrl,
     initBackend,
+    restartBackend,
     tauriSetup,
     withApiToken,
   } from './lib/api';
@@ -173,6 +174,16 @@
     activeWs?.close();
     activeWs = null;
     backendReady = false;
+    await startBackendAndWs();
+  }
+
+  async function restartBackendAndReconnect() {
+    activeWs?.close();
+    activeWs = null;
+    backendReady = false;
+    backendError = null;
+    startupStatus = 'Reiniciando servidor local Python...';
+    await restartBackend();
     await startBackendAndWs();
   }
 
@@ -656,6 +667,35 @@
     open={diagnosticsOpen}
     onClose={() => (diagnosticsOpen = false)}
     onNotify={notify}
+    onOpenSettings={() => {
+      if (settings) {
+        settingsOpen = true;
+      } else {
+        notify('Los ajustes estarán disponibles cuando el servidor local arranque', true);
+      }
+    }}
+    onOpenOnboarding={async () => {
+      try {
+        setupStatus = await tauriSetup.getStatus();
+        onboardingOpen = true;
+      } catch (err) {
+        notify(`Error abriendo asistente: ${err}`, true);
+      }
+    }}
+    onBackendRebuilt={async () => {
+      gpuWarningDismissed = false;
+      setupStatus = await tauriSetup.getStatus();
+      await restartBackendAndReconnect();
+    }}
+    onRestartBackend={restartBackendAndReconnect}
+    onApplyRecommendedHardware={async () => {
+      const res = await backendApi.applyRecommendedHardware();
+      settings = res.settings;
+      gpu = res.hardware;
+      notify(
+        `Perfil recomendado aplicado: ${res.settings.model} (${res.settings.compute_type})`,
+      );
+    }}
   />
 
   {#if toast}

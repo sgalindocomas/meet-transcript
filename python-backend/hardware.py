@@ -84,6 +84,12 @@ def configure_native_runtime_paths() -> List[str]:
 
     if sys.platform == "win32":
         _install_windows_no_window_popen()
+        try:
+            # Suppress blocking Windows modal dialogs (e.g. missing DLL entry point popups)
+            # so Python raises OSError/ImportError cleanly instead of hanging background workers.
+            ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+        except Exception:
+            pass
 
     candidate_bins: List[Path] = []
     exe_dir = Path(sys.executable).resolve().parent

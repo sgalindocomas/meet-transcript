@@ -638,9 +638,16 @@ pub async fn ensure_backend_running(
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+            .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             .env("MEET_TRANSCRIPT_API_TOKEN", &state.api_token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+            #[cfg(target_os = "windows")]
+            {
+                cmd.env("HF_HUB_DISABLE_SYMLINKS", "1");
+            }
 
             augment_python_env_path(&mut cmd, &python);
             apply_no_window(&mut cmd);
