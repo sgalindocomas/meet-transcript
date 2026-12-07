@@ -372,6 +372,35 @@ class BackendApiProviderTests(unittest.TestCase):
         if cls._tmp_home is not None:
             cls._tmp_home.cleanup()
 
+    def test_create_fastapi_app_disables_native_telemetry_when_supported(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _ModernFastAPI:
+            def __init__(self, *, title: str = "", lifespan: object = None, telemetry: object = None) -> None:
+                captured["title"] = title
+                captured["lifespan"] = lifespan
+                captured["telemetry"] = telemetry
+
+        class _LegacyFastAPI:
+            def __init__(self, *, title: str = "", lifespan: object = None) -> None:
+                captured["legacy_title"] = title
+                captured["legacy_lifespan"] = lifespan
+
+        self.app_mod._create_fastapi_app(_ModernFastAPI)
+        tel = captured["telemetry"]
+        self.assertIsInstance(tel, dict)
+        assert isinstance(tel, dict)
+        self.assertIs(tel["tracing"], False)
+        self.assertIs(tel["metrics"], False)
+        self.assertIs(tel["logs"], False)
+        self.assertIs(tel["operation_spans"], False)
+        self.assertIs(tel["auto_configure"], False)
+        self.assertTrue(callable(tel["exclude"]))
+        self.assertTrue(tel["exclude"]({"type": "http", "path": "/health"}))
+
+        self.app_mod._create_fastapi_app(_LegacyFastAPI)
+        self.assertEqual(captured["legacy_title"], "Meet Transcript WhisperX Backend")
+
     def test_health_and_providers_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

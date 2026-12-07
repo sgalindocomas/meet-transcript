@@ -1,4 +1,5 @@
-fastapi>=0.115.0
+fastapi>=0.165.2; python_version >= "3.11"
+fastapi>=0.115.0,<0.142.0; python_version < "3.11"
 uvicorn[standard]>=0.30.0
 psutil>=6.0.0
 platformdirs>=4.3.0

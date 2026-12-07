@@ -715,6 +715,33 @@ struct InstalledRuntimeCheck {
     cuda_error: Option<String>,
 }
 
+const DETAILED_ENV_PROBE_SCRIPT: &str = concat!(
+    "import sys, fastapi, uvicorn, whisperx, torch; import hardware; ",
+    "f=hardware.find_ffmpeg(); ",
+    "cv=getattr(torch.version,'cuda',None); ",
+    "ca=bool(torch.cuda.is_available()); ",
+    "ko=False; ke='';\n",
+    "if ca:\n",
+    "    try:\n",
+    "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
+    "    except Exception as e:\n",
+    "        ke=str(e).replace('\\n',' ')\n",
+    "print(f'OK|py={sys.version.split()[0]}|torch={torch.__version__}|cuda_build={cv}|cuda={ca}|kernel={ko}|ffmpeg={bool(f)}|err={ke}')"
+);
+
+const INSTALLED_RUNTIME_PROBE_SCRIPT: &str = concat!(
+    "import fastapi, uvicorn, whisperx, torch; ",
+    "cv=getattr(torch.version,'cuda',None) or ''; ",
+    "ca=bool(torch.cuda.is_available()); ",
+    "ko=False; ke='';\n",
+    "if ca:\n",
+    "    try:\n",
+    "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
+    "    except Exception as e:\n",
+    "        ke=str(e).replace('\\n',' ')\n",
+    "print(f'RUNTIME_OK|torch={torch.__version__}|cuda_ver={cv}|cuda={ca}|kernel={ko}|err={ke}')"
+);
+
 fn verify_python_environment_detailed(
     python_exe: &str,
     backend_dir: &Path,
@@ -723,22 +750,7 @@ fn verify_python_environment_detailed(
     if backend_dir.is_dir() {
         cmd.current_dir(backend_dir);
     }
-    cmd.args([
-        "-c",
-        concat!(
-            "import sys, fastapi, uvicorn, whisperx, torch; import hardware; ",
-            "f=hardware.find_ffmpeg(); ",
-            "cv=getattr(torch.version,'cuda',None); ",
-            "ca=bool(torch.cuda.is_available()); ",
-            "ko=False; ke='';\n",
-            "if ca:\n",
-            "    try:\n",
-            "        t=torch.zeros(4,device='cuda'); _=(t+1).item(); ko=True\n",
-            "    except Exception as e:\n",
-            "        ke=str(e).replace('\\n',' ')\n",
-            "print(f'OK|py={sys.version.split()[0]}|torch={torch.__version__}|cuda_build={cv}|cuda={ca}|kernel={ko}|ffmpeg={bool(f)}|err={ke}')"
-        ),
-    ]);
+    cmd.args(["-c", DETAILED_ENV_PROBE_SCRIPT]);
     augment_python_env_path(&mut cmd, python_exe);
     apply_no_window(&mut cmd);
 
@@ -770,21 +782,7 @@ fn verify_python_environment_detailed(
 
 fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, String> {
     let mut cmd = Command::new(python_exe);
-    cmd.args([
-        "-c",
-        concat!(
-            "import fastapi, uvicorn, whisperx, torch; ",
-            "cv=getattr(torch.version,'cuda',None) or ''; ",
-            "ca=bool(torch.cuda.is_available()); ",
-            "ko=False; ke='';\n",
-            "if ca:\n",
-            "    try:\n",
-            "        t=torch.zeros(4,device='cuda'); _=(t+1).item(); ko=True\n",
-            "    except Exception as e:\n",
-            "        ke=str(e).replace('\\n',' ')\n",
-            "print(f'RUNTIME_OK|torch={torch.__version__}|cuda_ver={cv}|cuda={ca}|kernel={ko}|err={ke}')"
-        ),
-    ]);
+    cmd.args(["-c", INSTALLED_RUNTIME_PROBE_SCRIPT]);
     augment_python_env_path(&mut cmd, python_exe);
     apply_no_window(&mut cmd);
 
@@ -2825,5 +2823,13 @@ mod tests {
             build_diarization_diagnostic_check("whisperx", "none", true, false, false, false);
         assert_eq!(none_ok.status, "ok");
         assert!(none_ok.summary.contains("Sin diarización"));
+    }
+
+    #[test]
+    fn cuda_kernel_probe_scripts_reduce_tensor_to_scalar_before_item() {
+        for script in [DETAILED_ENV_PROBE_SCRIPT, INSTALLED_RUNTIME_PROBE_SCRIPT] {
+            assert!(script.contains(".sum().item()"));
+            assert!(!script.contains("(t+1).item()"));
+        }
     }
 }

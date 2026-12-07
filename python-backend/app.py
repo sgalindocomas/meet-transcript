@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
 import os
 import signal
@@ -140,7 +141,28 @@ async def lifespan(_app: FastAPI):
         gpu_monitor.shutdown()
 
 
-app = FastAPI(title="Meet Transcript WhisperX Backend", lifespan=lifespan)
+def _create_fastapi_app(fastapi_cls: type[FastAPI] = FastAPI) -> FastAPI:
+    kwargs: Dict[str, Any] = {
+        "title": "Meet Transcript WhisperX Backend",
+        "lifespan": lifespan,
+    }
+    try:
+        params = inspect.signature(fastapi_cls.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "telemetry" in params:
+        kwargs["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+            "exclude": lambda _scope: True,
+        }
+    return fastapi_cls(**kwargs)
+
+
+app = _create_fastapi_app()
 
 ALLOWED_ORIGINS = [
     "http://localhost:1420",

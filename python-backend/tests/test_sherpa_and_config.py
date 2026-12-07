@@ -103,6 +103,12 @@ class ConfigAndRequirementsTests(unittest.TestCase):
         comment_indices = [i for i, l in enumerate(lines) if l.startswith("#")]
         self.assertTrue(all(sherpa_idx < ci for ci in comment_indices))
 
+    def test_requirements_txt_avoids_fastapi_otel_146_incompatibility(self) -> None:
+        req_text = (BACKEND_DIR / "requirements.txt").read_text(encoding="utf-8")
+        lines = [line.strip() for line in req_text.splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertIn('fastapi>=0.165.2; python_version >= "3.11"', lines)
+        self.assertIn('fastapi>=0.115.0,<0.142.0; python_version < "3.11"', lines)
+
     def test_models_dir_constant_and_clean_install_defaults(self) -> None:
         self.assertEqual(self.config.MODELS_DIR, self.config.DATA_DIR / "models")
         with tempfile.TemporaryDirectory() as tmp_str:

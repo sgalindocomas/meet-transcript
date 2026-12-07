@@ -706,9 +706,12 @@ pub async fn ensure_backend_running(
             }
             let status_code = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let tail = format_log_tail(&state.recent_logs(), 25);
+            let hint = diagnose_backend_crash(&tail);
             return Err(format!(
-                "El backend respondió con error HTTP {} en /health: {}",
-                status_code, body
+                "El backend respondió con error HTTP {} en /health: {}{}",
+                status_code, body, hint
             ));
         }
 
@@ -767,6 +770,12 @@ fn diagnose_backend_crash(log_tail: &str) -> String {
     if lower.contains("no module named") || lower.contains("modulenotfounderror") {
         return "\n\nCausa probable: El entorno Python seleccionado no tiene instalados todos los paquetes requeridos (FastAPI / Uvicorn / WhisperX).\nSolución: Pulsa 'Abrir asistente de instalación' para instalar o reparar el entorno aislado.".to_string();
     }
+    if lower.contains("fastapi")
+        && lower.contains("get_logger")
+        && lower.contains("positional argument")
+    {
+        return "\n\nCausa probable: Incompatibilidad entre una versión anterior de FastAPI y opentelemetry-api >= 1.46.0.\nSolución: Abre el Asistente de instalación para reparar/actualizar dependencias (FastAPI >= 0.165.2) o ejecuta `uv pip install --upgrade \"fastapi>=0.165.2\"` en el entorno Python.".to_string();
+    }
     if lower.contains("winerror 10013") || lower.contains("address already in use") || lower.contains("errno 98") {
         return "\n\nCausa probable: Puerto local bloqueado por el sistema o cortafuegos.".to_string();
     }
@@ -797,5 +806,14 @@ mod tests {
         let (chosen, note) = select_available_local_port(occupied).expect("fallback port");
         assert_ne!(chosen, occupied);
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn diagnose_backend_crash_detects_fastapi_otel_mismatch() {
+        let log = r#"File "...\fastapi\telemetry\_asgi.py", line 332, in __call__
+TypeError: get_logger() takes 1 positional argument but 3 positional arguments (and 1 keyword-only argument) were given"#;
+        let hint = diagnose_backend_crash(log);
+        assert!(hint.contains("opentelemetry-api"));
+        assert!(hint.contains("0.165.2"));
     }
 }
