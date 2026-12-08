@@ -118,6 +118,31 @@ pub fn augment_python_env_path(cmd: &mut Command, python_exe: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         extra_dirs.push(py_dir.to_path_buf());
+        if let Some(env_root) = py_dir.parent() {
+            let lib_dir = env_root.join("lib");
+            if let Ok(entries) = fs::read_dir(&lib_dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let name = fname.to_string_lossy();
+                    if name.starts_with("python3") {
+                        let site_pkgs = entry.path().join("site-packages");
+                        let torch_lib = site_pkgs.join("torch").join("lib");
+                        if torch_lib.is_dir() {
+                            extra_dirs.push(torch_lib);
+                        }
+                        let nvidia_pkgs = site_pkgs.join("nvidia");
+                        if let Ok(nv_entries) = fs::read_dir(&nvidia_pkgs) {
+                            for nv in nv_entries.flatten() {
+                                let nv_lib = nv.path().join("lib");
+                                if nv_lib.is_dir() {
+                                    extra_dirs.push(nv_lib);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     extra_dirs.push(app_data_dir().join("bin"));
@@ -127,12 +152,23 @@ pub fn augment_python_env_path(cmd: &mut Command, python_exe: &str) {
         return;
     }
 
-    let mut combined: Vec<PathBuf> = existing_extra;
+    let mut combined: Vec<PathBuf> = existing_extra.clone();
     if let Some(current_path) = std::env::var_os("PATH") {
         combined.extend(std::env::split_paths(&current_path));
     }
     if let Ok(joined) = std::env::join_paths(combined) {
         cmd.env("PATH", joined);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut ld_paths: Vec<PathBuf> = existing_extra;
+        if let Some(current_ld) = std::env::var_os("LD_LIBRARY_PATH") {
+            ld_paths.extend(std::env::split_paths(&current_ld));
+        }
+        if let Ok(joined_ld) = std::env::join_paths(ld_paths) {
+            cmd.env("LD_LIBRARY_PATH", joined_ld);
+        }
     }
 }
 
@@ -140,7 +176,7 @@ pub fn verify_python_environment_fast(python_exe: &str) -> bool {
     let mut cmd = Command::new(python_exe);
     cmd.args([
         "-c",
-        "import importlib.util, sys; mods=('fastapi','uvicorn','whisperx','torch'); sys.exit(0 if all(importlib.util.find_spec(m) for m in mods) else 1)",
+        "import importlib.util, sys; mods=('fastapi','uvicorn','whisperx','faster_whisper','ctranslate2','torch'); sys.exit(0 if all(importlib.util.find_spec(m) for m in mods) else 1)",
     ]);
     augment_python_env_path(&mut cmd, python_exe);
     apply_no_window(&mut cmd);
@@ -373,26 +409,61 @@ pub fn python_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-pub fn resolve_python_executable() -> String {
+pub fn order_python_candidates(
+    explicit_env: Option<&str>,
+    managed_venv: PathBuf,
+    settings_conda_py: Option<&str>,
+    extra_candidates: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let mut ordered: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !ordered.contains(&p) {
+            ordered.push(p);
+        }
+    };
 
+    if let Some(explicit) = explicit_env {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+
+    // Always prioritize the app-managed isolated uv venv over stale external Conda environments
+    push_unique(managed_venv);
+
+    if let Some(py) = settings_conda_py {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+
+    for cand in extra_candidates {
+        push_unique(cand);
+    }
+
+    ordered
+}
+
+pub fn resolve_python_executable() -> String {
+    let explicit_env = std::env::var("MEET_TRANSCRIPT_PYTHON").ok();
     let settings_path = settings_file_path();
-    if let Ok(content) = std::fs::read_to_string(&settings_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(py) = val.get("conda_python").and_then(|v| v.as_str()) {
-                let trimmed = py.trim();
-                if !trimmed.is_empty() {
-                    ordered.push(PathBuf::from(trimmed));
-                }
-            }
-        }
-    }
+    let settings_conda = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|val| {
+            val.get("conda_python")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
 
-    for cand in python_candidates() {
-        if !ordered.contains(&cand) {
-            ordered.push(cand);
-        }
-    }
+    let ordered = order_python_candidates(
+        explicit_env.as_deref(),
+        managed_venv_python(),
+        settings_conda.as_deref(),
+        python_candidates(),
+    );
 
     let existing: Vec<String> = ordered
         .into_iter()
@@ -804,6 +875,30 @@ mod tests {
         let list = python_candidates();
         assert!(list.iter().any(|p| p.to_string_lossy().contains("venv")));
         assert!(list.iter().any(|p| p.to_string_lossy().contains("whisperx")));
+    }
+
+    #[test]
+    fn order_python_candidates_prioritizes_managed_venv_over_stale_settings_conda() {
+        let managed = PathBuf::from("/app/data/venv/bin/python");
+        let stale_conda = "/home/user/miniconda3/envs/whisperx/bin/python";
+        let ordered = order_python_candidates(
+            None,
+            managed.clone(),
+            Some(stale_conda),
+            vec![managed.clone(), PathBuf::from(stale_conda)],
+        );
+        assert_eq!(ordered[0], managed);
+        assert_eq!(ordered[1], PathBuf::from(stale_conda));
+
+        let explicit = "/custom/dev/python";
+        let with_explicit = order_python_candidates(
+            Some(explicit),
+            managed.clone(),
+            Some(stale_conda),
+            vec![managed.clone()],
+        );
+        assert_eq!(with_explicit[0], PathBuf::from(explicit));
+        assert_eq!(with_explicit[1], managed);
     }
 
     #[test]

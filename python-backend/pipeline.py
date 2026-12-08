@@ -437,6 +437,37 @@ def build_single_track_segments(
     return segments_out
 
 
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> Optional[bool]:
+    """Return True if fn accepts kwarg_name, False if definitely not, or None if inspection fails."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    if kwarg_name in params:
+        return True
+    for param in params.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _call_with_optional_progress(
+    fn: Any,
+    *args: Any,
+    progress_callback: Optional[Callable[[float], None]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke fn with progress_callback only when supported by the installed WhisperX version."""
+    if progress_callback is None or _accepts_kwarg(fn, "progress_callback") is False:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, progress_callback=progress_callback, **kwargs)
+    except TypeError as exc:
+        if "progress_callback" not in str(exc):
+            raise
+        return fn(*args, **kwargs)
+
+
 def _instantiate_diarizer(
     diarization_cls: Any,
     hf_token: str,
@@ -499,11 +530,12 @@ def run_diarization_safely(
 
         if diarize_model is None:
             raise RuntimeError("DiarizationPipeline devolvió None (posible token HF sin acceso a repositorio gated)")
-        diarize_segments = diarize_model(
+        diarize_segments = _call_with_optional_progress(
+            diarize_model,
             audio_path,
+            progress_callback=progress_callback,
             min_speakers=min_speakers,
             max_speakers=max_speakers,
-            progress_callback=progress_callback,
         )
         if diarize_segments is None:
             raise RuntimeError("PyAnnote no devolvió segmentos de hablantes (verifica permisos del token HF)")
@@ -894,6 +926,8 @@ class WhisperXWorker:
             compute_capability=torch_info["compute_capability"],
             ram_total_mb=ram_total_mb,
             cpu_cores=cpu_cores,
+            supported_compute_types=torch_info.get("ctranslate2_compute_types"),
+            faster_whisper_version=torch_info.get("faster_whisper_version"),
         )
 
         device = profile["device"]
@@ -999,11 +1033,12 @@ class WhisperXWorker:
                     f"Transcribiendo micrófono ({pct:.0f}%)...",
                 )
 
-            mic_res = asr_model.transcribe(
+            mic_res = _call_with_optional_progress(
+                asr_model.transcribe,
                 mic_audio,
+                progress_callback=on_mic_prog,
                 batch_size=resolved_batch,
                 language=job.language,
-                progress_callback=on_mic_prog,
             )
 
             self._check_cancelled(job.session_id)
@@ -1026,11 +1061,12 @@ class WhisperXWorker:
                     f"Transcribiendo audio del sistema ({pct:.0f}%)...",
                 )
 
-            sys_res = asr_model.transcribe(
+            sys_res = _call_with_optional_progress(
+                asr_model.transcribe,
                 sys_audio,
+                progress_callback=on_sys_prog,
                 batch_size=resolved_batch,
                 language=job.language,
-                progress_callback=on_sys_prog,
             )
 
             del asr_model
@@ -1158,11 +1194,12 @@ class WhisperXWorker:
                     f"Transcribiendo audio ({pct:.0f}%)...",
                 )
 
-            result = asr_model.transcribe(
+            result = _call_with_optional_progress(
+                asr_model.transcribe,
                 audio,
+                progress_callback=on_asr_prog,
                 batch_size=resolved_batch,
                 language=job.language,
-                progress_callback=on_asr_prog,
             )
 
             del asr_model
@@ -1193,14 +1230,15 @@ class WhisperXWorker:
                             f"Alineando palabras ({pct:.0f}%)...",
                         )
 
-                    result = whisperx.align(
+                    result = _call_with_optional_progress(
+                        whisperx.align,
                         result["segments"],
                         align_model,
                         align_metadata,
                         audio,
                         device,
-                        return_char_alignments=False,
                         progress_callback=on_align_prog,
+                        return_char_alignments=False,
                     )
                     del align_model
                 except Exception as align_exc:

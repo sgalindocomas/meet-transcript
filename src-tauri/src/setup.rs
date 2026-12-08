@@ -6,7 +6,7 @@ use crate::backend::{
     run_output_with_timeout, settings_file_path, verify_python_environment_fast, BackendState,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -75,6 +75,22 @@ pub struct SetupProgressEvent {
     pub log: Option<String>,
 }
 
+const ENV_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const ENV_MANIFEST_FILENAME: &str = ".env-manifest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct EnvManifest {
+    schema_version: u32,
+    app_version: String,
+    profile_id: String,
+    torch_backend: String,
+    gpu_name: Option<String>,
+    compute_cap: Option<String>,
+    driver_major: Option<u32>,
+    #[serde(default)]
+    packages: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct NvidiaGpuProbe {
     name: Option<String>,
@@ -84,9 +100,20 @@ struct NvidiaGpuProbe {
 }
 
 impl NvidiaGpuProbe {
-    fn compute_major(&self) -> Option<u32> {
+    fn compute_cap_tuple(&self) -> Option<(u32, u32)> {
         let cap = self.compute_cap.as_deref()?.trim();
-        cap.split('.').next()?.parse::<u32>().ok()
+        let mut parts = cap.split('.');
+        let maj = parts.next()?.parse::<u32>().ok()?;
+        let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        Some((maj, min))
+    }
+
+    fn compute_major(&self) -> Option<u32> {
+        self.compute_cap_tuple().map(|(maj, _)| maj)
+    }
+
+    fn is_pre_pascal(&self) -> bool {
+        self.compute_major().map(|m| m < 6).unwrap_or(false)
     }
 
     fn is_blackwell_or_newer(&self) -> bool {
@@ -107,40 +134,56 @@ impl NvidiaGpuProbe {
     }
 }
 
+fn resolve_hardware_profile_id(gpu: &NvidiaGpuProbe) -> &'static str {
+    if gpu.name.is_none() || gpu.is_pre_pascal() {
+        return "cpu";
+    }
+    let min_cu12_driver: u32 = if cfg!(target_os = "windows") { 528 } else { 525 };
+    let min_blackwell: u32 = if cfg!(target_os = "windows") { 572 } else { 570 };
+    let drv_major = parse_driver_major(gpu.driver_version.as_deref());
+
+    if gpu.is_blackwell_or_newer() {
+        return match drv_major {
+            Some(m) if m < min_blackwell => "cpu",
+            _ => "cuda128",
+        };
+    }
+
+    match drv_major {
+        Some(m) if m >= 570 => "cuda128",
+        Some(m) if m >= min_cu12_driver => "cuda126",
+        Some(_) => "cpu",
+        None => "cuda128",
+    }
+}
+
 fn torch_package_specs(torch_backend: &str) -> [&'static str; 3] {
     if torch_backend == "cu130" {
         ["torch", "torchvision", "torchaudio"]
     } else {
-        ["torch<2.9", "torchvision<0.24", "torchaudio<2.9"]
+        ["torch>=2.8.0,<2.9.0", "torchvision>=0.23.0,<0.24.0", "torchaudio>=2.8.0,<2.9.0"]
     }
+}
+
+fn ai_package_specs() -> [&'static str; 3] {
+    [
+        "whisperx>=3.8.4,<4.0",
+        "faster-whisper>=1.1.0",
+        "ctranslate2>=4.5.0",
+    ]
 }
 
 /// Returns ordered PyTorch `--torch-backend` candidates tailored to the detected NVIDIA GPU & driver.
 /// Avoids `--torch-backend=auto` pitfalls where:
-/// 1) CUDA 13 drivers (e.g. RTX 5060) resolve `auto` -> `cu130`, which lacks `torch~=2.8.0` required by WhisperX, causing fallback to CPU PyPI wheels.
+/// 1) CUDA 13 drivers (e.g. RTX 5060) resolve `auto` -> `cu130`, which lacks `torch~=2.8.0` required by WhisperX >= 3.8.4, causing silent downgrades of WhisperX.
 /// 2) Windows DCH drivers omit `nvml.dll` from `System32`, causing `auto` to silently fall back to CPU.
+/// 3) Legacy drivers (< 525/528) or pre-Pascal GPUs (< sm_60) cannot run modern CTranslate2 CUDA 12 builds, so we target clean CPU instead of broken hybrids.
 fn select_cuda_backend_candidates(gpu: &NvidiaGpuProbe) -> Vec<&'static str> {
-    if gpu.name.is_none() {
-        return vec!["cpu"];
-    }
-
-    let min_cu12_driver: u32 = if cfg!(target_os = "windows") { 528 } else { 525 };
-    let drv_major = parse_driver_major(gpu.driver_version.as_deref());
-
-    if gpu.is_blackwell_or_newer() {
-        // Blackwell (sm_100 / sm_120, e.g. RTX 5050/5060/5070/5080/5090) requires CUDA >= 12.8.
-        // Prefer cu128 first because it supports sm_120 AND ships PyTorch 2.7/2.8/2.9+ wheels compatible with WhisperX.
-        return vec!["cu128", "cu129", "cu130"];
-    }
-
-    match drv_major {
-        Some(m) if m >= 570 => vec!["cu128", "cu126", "cu129"],
-        Some(m) if m >= min_cu12_driver => vec!["cu126", "cu128", "cu124"],
-        Some(_) => {
-            // Legacy driver (< 525/528): try CUDA 11.8 first, then fall back to CPU so installation still succeeds.
-            vec!["cu118", "cpu"]
-        }
-        None => vec!["cu128", "cu126", "cu129"],
+    match resolve_hardware_profile_id(gpu) {
+        "cuda128" if gpu.is_blackwell_or_newer() => vec!["cu128", "cu129"],
+        "cuda128" => vec!["cu128", "cu126", "cu129"],
+        "cuda126" => vec!["cu126", "cu128"],
+        _ => vec!["cpu"],
     }
 }
 
@@ -302,6 +345,49 @@ fn find_uv_executable(app: &AppHandle, require_torch_backend: bool) -> Option<Pa
     None
 }
 
+fn parse_nvidia_smi_csv(stdout: &str) -> NvidiaGpuProbe {
+    let mut best: Option<((u32, u32, u64), NvidiaGpuProbe)> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let name = parts
+            .first()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && *s != "[N/A]");
+        if name.is_none() {
+            continue;
+        }
+        let vram_mb = parts
+            .get(1)
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let driver_version = parts
+            .get(2)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && *s != "[N/A]");
+        let compute_cap = parts
+            .get(3)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && *s != "[N/A]");
+
+        let probe = NvidiaGpuProbe {
+            name,
+            vram_mb,
+            driver_version,
+            compute_cap,
+        };
+        let (maj, min) = probe.compute_cap_tuple().unwrap_or((0, 0));
+        let score = (maj, min, probe.vram_mb.unwrap_or(0));
+        match &best {
+            Some((best_score, _)) if *best_score >= score => {}
+            _ => best = Some((score, probe)),
+        }
+    }
+    best.map(|(_, p)| p).unwrap_or_default()
+}
+
 fn detect_nvidia_gpu() -> NvidiaGpuProbe {
     let mut candidates = vec![PathBuf::from("nvidia-smi")];
     if cfg!(target_os = "windows") {
@@ -324,31 +410,9 @@ fn detect_nvidia_gpu() -> NvidiaGpuProbe {
             if let Ok(out) = run_output_with_timeout(&mut cmd, Duration::from_secs(4)) {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
-                    if let Some(first_line) = text.lines().next() {
-                        let parts: Vec<&str> = first_line.split(',').collect();
-                        let name = parts
-                            .first()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let vram_mb = parts
-                            .get(1)
-                            .and_then(|s| s.trim().parse::<u64>().ok());
-                        let driver_version = parts
-                            .get(2)
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty() && *s != "[N/A]");
-                        let compute_cap = parts
-                            .get(3)
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty() && *s != "[N/A]");
-                        if name.is_some() {
-                            return NvidiaGpuProbe {
-                                name,
-                                vram_mb,
-                                driver_version,
-                                compute_cap,
-                            };
-                        }
+                    let probe = parse_nvidia_smi_csv(&text);
+                    if probe.name.is_some() {
+                        return probe;
                     }
                 }
             }
@@ -754,6 +818,28 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
         let min_cu12: u32 = if cfg!(target_os = "windows") { 528 } else { 525 };
         let min_blackwell: u32 = if cfg!(target_os = "windows") { 572 } else { 570 };
 
+        if gpu.is_pre_pascal() {
+            return DiagnosticCheck {
+                id: "gpu".to_string(),
+                category: "Hardware".to_string(),
+                title: "GPU NVIDIA y controlador".to_string(),
+                status: "warning".to_string(),
+                summary: format!(
+                    "{} ({}{}) detectada. Esta arquitectura es anterior a Pascal (sm_60).",
+                    name, vram_txt, cap_txt
+                ),
+                impact: Some(
+                    "CTranslate2 / WhisperX moderno requiere CUDA 12 (arquitectura Pascal sm_60 o superior). En esta GPU se instalará y ejecutará en modo CPU (int8).".to_string(),
+                ),
+                remediation: Some(
+                    "Usa el perfil CPU recomendado ('small' o 'medium' en int8).".to_string(),
+                ),
+                repair_action: Some("apply_recommended".to_string()),
+                repair_label: Some("Aplicar perfil CPU recomendado".to_string()),
+                repair_command: None,
+            };
+        }
+
         if let Some(major) = parse_driver_major(gpu.driver_version.as_deref()) {
             if gpu.is_blackwell_or_newer() && major < min_blackwell {
                 return DiagnosticCheck {
@@ -784,15 +870,14 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
                     title: "GPU NVIDIA y controlador".to_string(),
                     status: "warning".to_string(),
                     summary: format!(
-                        "{} ({}{}) detectada con driver antiguo ({}). PyTorch con CUDA 12 requiere driver >= {}.",
+                        "{} ({}{}) detectada con driver antiguo ({}). PyTorch y CTranslate2 con CUDA 12 requieren driver >= {}.",
                         name, vram_txt, cap_txt, drv, min_cu12
                     ),
                     impact: Some(
-                        "No se podrá aprovechar CUDA 12 moderno; el motor usará CUDA 11.8 o modo CPU con menor velocidad de transcripción."
-                            .to_string(),
+                        "Con un driver tan antiguo no es compatible CUDA 12; la app instalará dependencias en modo CPU (mucho más lento) hasta actualizar el controlador.".to_string(),
                     ),
                     remediation: Some(
-                        "Actualiza el controlador oficial de NVIDIA desde nvidia.com/drivers y pulsa Reevaluar para activar aceleración CUDA completa.".to_string(),
+                        "Actualiza el controlador oficial de NVIDIA desde nvidia.com/drivers y luego pulsa 'Reparar entorno Python' para activar aceleración CUDA 12.".to_string(),
                     ),
                     repair_action: Some("recheck".to_string()),
                     repair_label: Some("Reevaluar GPU".to_string()),
@@ -834,62 +919,229 @@ fn check_gpu_probe(gpu: &NvidiaGpuProbe) -> DiagnosticCheck {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct RuntimeProbeJson {
+    #[serde(default)]
+    python_version: String,
+    #[serde(default)]
+    packages: BTreeMap<String, String>,
+    #[serde(default)]
+    torch_cuda_version: Option<String>,
+    #[serde(default)]
+    torch_cuda_available: bool,
+    #[serde(default)]
+    torch_kernel_ok: bool,
+    #[serde(default)]
+    ctranslate2_cuda_ok: bool,
+    #[serde(default)]
+    ctranslate2_compute_types: Vec<String>,
+    #[serde(default)]
+    cuda_error: Option<String>,
+    #[serde(default)]
+    ffmpeg_ok: bool,
+    #[serde(default)]
+    versions_ok: bool,
+    #[serde(default)]
+    missing_or_outdated: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct InstalledRuntimeCheck {
     summary: String,
     torch_cuda_version: Option<String>,
     cuda_available: bool,
     cuda_kernel_ok: bool,
+    ctranslate2_cuda_ok: bool,
     cuda_error: Option<String>,
+    ffmpeg_ok: bool,
+    versions_ok: bool,
+    missing_or_outdated: Vec<String>,
+    packages: BTreeMap<String, String>,
 }
 
 const DETAILED_ENV_PROBE_SCRIPT: &str = concat!(
-    "import ctypes, importlib.util, sys\n",
+    "import ctypes, importlib.metadata, importlib.util, inspect, json, os, pathlib, site, sys\n",
     "if sys.platform == 'win32':\n",
     "    ctypes.windll.kernel32.SetErrorMode(3)\n",
-    "import fastapi, uvicorn, whisperx, torch, hardware\n",
+    "import fastapi, uvicorn, whisperx, faster_whisper, ctranslate2, torch, hardware\n",
+    "hardware.configure_native_runtime_paths()\n",
     "if importlib.util.find_spec('torchvision') is not None:\n",
     "    import torchvision\n",
     "if importlib.util.find_spec('torchaudio') is not None:\n",
     "    import torchaudio\n",
     "from transformers import Pipeline\n",
+    "def _ver(d):\n",
+    "    try:\n",
+    "        return importlib.metadata.version(d)\n",
+    "    except Exception:\n",
+    "        return ''\n",
+    "def _vt(v):\n",
+    "    out=[]\n",
+    "    for s in str(v or '').split('+',1)[0].split('.'):\n",
+    "        dg=''.join(c for c in s if c.isdigit())\n",
+    "        if not dg:\n",
+    "            break\n",
+    "        out.append(int(dg))\n",
+    "    return tuple(out)\n",
+    "pkgs={'torch':getattr(torch,'__version__',_ver('torch')),'torchvision':_ver('torchvision'),'torchaudio':_ver('torchaudio'),'whisperx':_ver('whisperx'),'faster-whisper':_ver('faster-whisper'),'ctranslate2':_ver('ctranslate2'),'fastapi':_ver('fastapi'),'sherpa-onnx':_ver('sherpa-onnx')}\n",
+    "issues=[]\n",
+    "wx_t=_vt(pkgs['whisperx']); fw_t=_vt(pkgs['faster-whisper']); ct_t=_vt(pkgs['ctranslate2'])\n",
+    "has_cb=False\n",
+    "try:\n",
+    "    has_cb='progress_callback' in inspect.signature(whisperx.asr.FasterWhisperPipeline.transcribe).parameters\n",
+    "except Exception:\n",
+    "    pass\n",
+    "if wx_t and wx_t < (3,8,4) and not has_cb:\n",
+    "    issues.append(f'whisperx=={pkgs[\"whisperx\"]} (<3.8.4)')\n",
+    "if fw_t and fw_t < (1,1,0):\n",
+    "    issues.append(f'faster-whisper=={pkgs[\"faster-whisper\"]} (<1.1.0)')\n",
+    "if ct_t and ct_t < (4,5,0):\n",
+    "    issues.append(f'ctranslate2=={pkgs[\"ctranslate2\"]} (<4.5.0)')\n",
     "f=hardware.find_ffmpeg()\n",
     "cv=getattr(torch.version,'cuda',None)\n",
     "ca=bool(torch.cuda.is_available())\n",
-    "ko=False; ke=''\n",
+    "ko=False; cto=False; ctt=[]; ke=[]\n",
     "if ca:\n",
     "    try:\n",
     "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
     "    except Exception as e:\n",
-    "        ke=str(e).replace('\\n',' ')\n",
-    "print(f'OK|py={sys.version.split()[0]}|torch={torch.__version__}|cuda_build={cv}|cuda={ca}|kernel={ko}|ffmpeg={bool(f)}|err={ke}')"
+    "        ke.append(f'torch: {e}')\n",
+    "    try:\n",
+    "        if int(ctranslate2.get_cuda_device_count()) > 0:\n",
+    "            ctt=sorted(ctranslate2.get_supported_compute_types('cuda'))\n",
+    "            cto=bool(ctt)\n",
+    "        else:\n",
+    "            ke.append('ctranslate2: sin dispositivos CUDA')\n",
+    "    except Exception as e:\n",
+    "        ke.append(f'ctranslate2: {e}')\n",
+    "payload={'python_version':sys.version.split()[0],'packages':pkgs,'torch_cuda_version':cv,'torch_cuda_available':ca,'torch_kernel_ok':ko,'ctranslate2_cuda_ok':cto,'ctranslate2_compute_types':ctt,'cuda_error':(' | '.join(ke)).replace('\\n',' ') or None,'ffmpeg_ok':bool(f),'versions_ok':(len(issues)==0),'missing_or_outdated':issues}\n",
+    "print('ENV_JSON:' + json.dumps(payload, ensure_ascii=False))"
 );
 
 const INSTALLED_RUNTIME_PROBE_SCRIPT: &str = concat!(
-    "import ctypes, importlib.util, sys\n",
+    "import ctypes, importlib.metadata, importlib.util, inspect, json, os, pathlib, site, sys\n",
     "if sys.platform == 'win32':\n",
     "    ctypes.windll.kernel32.SetErrorMode(3)\n",
-    "import fastapi, uvicorn, whisperx, torch\n",
+    "def _prep_dlls():\n",
+    "    cands=[]\n",
+    "    for sp in ([site.getsitepackages()[0]] if site.getsitepackages() else []) + sys.path:\n",
+    "        if not sp:\n",
+    "            continue\n",
+    "        p=pathlib.Path(sp)\n",
+    "        if p.name != 'site-packages':\n",
+    "            continue\n",
+    "        if (p/'torch'/'lib').is_dir(): cands.append(str(p/'torch'/'lib'))\n",
+    "        nv=p/'nvidia'\n",
+    "        if nv.is_dir():\n",
+    "            sub='bin' if sys.platform=='win32' else 'lib'\n",
+    "            for d in nv.iterdir():\n",
+    "                if (d/sub).is_dir(): cands.append(str(d/sub))\n",
+    "    if cands:\n",
+    "        os.environ['PATH']=os.pathsep.join(cands + [os.environ.get('PATH','')])\n",
+    "        if sys.platform=='win32' and hasattr(os,'add_dll_directory'):\n",
+    "            for d in cands:\n",
+    "                try: os.add_dll_directory(d)\n",
+    "                except Exception: pass\n",
+    "_prep_dlls()\n",
+    "import fastapi, uvicorn, whisperx, faster_whisper, ctranslate2, torch\n",
     "if importlib.util.find_spec('torchvision') is not None:\n",
     "    import torchvision\n",
     "if importlib.util.find_spec('torchaudio') is not None:\n",
     "    import torchaudio\n",
     "from transformers import Pipeline\n",
-    "cv=getattr(torch.version,'cuda',None) or ''\n",
+    "def _ver(d):\n",
+    "    try:\n",
+    "        return importlib.metadata.version(d)\n",
+    "    except Exception:\n",
+    "        return ''\n",
+    "def _vt(v):\n",
+    "    out=[]\n",
+    "    for s in str(v or '').split('+',1)[0].split('.'):\n",
+    "        dg=''.join(c for c in s if c.isdigit())\n",
+    "        if not dg:\n",
+    "            break\n",
+    "        out.append(int(dg))\n",
+    "    return tuple(out)\n",
+    "pkgs={'torch':getattr(torch,'__version__',_ver('torch')),'torchvision':_ver('torchvision'),'torchaudio':_ver('torchaudio'),'whisperx':_ver('whisperx'),'faster-whisper':_ver('faster-whisper'),'ctranslate2':_ver('ctranslate2'),'fastapi':_ver('fastapi'),'sherpa-onnx':_ver('sherpa-onnx')}\n",
+    "issues=[]\n",
+    "wx_t=_vt(pkgs['whisperx']); fw_t=_vt(pkgs['faster-whisper']); ct_t=_vt(pkgs['ctranslate2'])\n",
+    "has_cb=False\n",
+    "try:\n",
+    "    has_cb='progress_callback' in inspect.signature(whisperx.asr.FasterWhisperPipeline.transcribe).parameters\n",
+    "except Exception:\n",
+    "    pass\n",
+    "if wx_t and wx_t < (3,8,4) and not has_cb:\n",
+    "    issues.append(f'whisperx=={pkgs[\"whisperx\"]} (<3.8.4)')\n",
+    "if fw_t and fw_t < (1,1,0):\n",
+    "    issues.append(f'faster-whisper=={pkgs[\"faster-whisper\"]} (<1.1.0)')\n",
+    "if ct_t and ct_t < (4,5,0):\n",
+    "    issues.append(f'ctranslate2=={pkgs[\"ctranslate2\"]} (<4.5.0)')\n",
+    "cv=getattr(torch.version,'cuda',None)\n",
     "ca=bool(torch.cuda.is_available())\n",
-    "ko=False; ke=''\n",
+    "ko=False; cto=False; ctt=[]; ke=[]\n",
     "if ca:\n",
     "    try:\n",
     "        t=torch.zeros(4,device='cuda'); _=(t+1).sum().item(); ko=True\n",
     "    except Exception as e:\n",
-    "        ke=str(e).replace('\\n',' ')\n",
-    "print(f'RUNTIME_OK|torch={torch.__version__}|cuda_ver={cv}|cuda={ca}|kernel={ko}|err={ke}')"
+    "        ke.append(f'torch: {e}')\n",
+    "    try:\n",
+    "        if int(ctranslate2.get_cuda_device_count()) > 0:\n",
+    "            ctt=sorted(ctranslate2.get_supported_compute_types('cuda'))\n",
+    "            cto=bool(ctt)\n",
+    "        else:\n",
+    "            ke.append('ctranslate2: sin dispositivos CUDA')\n",
+    "    except Exception as e:\n",
+    "        ke.append(f'ctranslate2: {e}')\n",
+    "payload={'python_version':sys.version.split()[0],'packages':pkgs,'torch_cuda_version':cv,'torch_cuda_available':ca,'torch_kernel_ok':ko,'ctranslate2_cuda_ok':cto,'ctranslate2_compute_types':ctt,'cuda_error':(' | '.join(ke)).replace('\\n',' ') or None,'ffmpeg_ok':True,'versions_ok':(len(issues)==0),'missing_or_outdated':issues}\n",
+    "print('RUNTIME_JSON:' + json.dumps(payload, ensure_ascii=False))"
 );
+
+fn parse_runtime_probe_json(marker_prefix: &str, stdout: &str) -> Option<InstalledRuntimeCheck> {
+    let line = stdout.lines().find(|l| l.contains(marker_prefix))?;
+    let json_str = line.split_once(marker_prefix)?.1.trim();
+    let parsed: RuntimeProbeJson = serde_json::from_str(json_str).ok()?;
+    let torch_v = parsed.packages.get("torch").cloned().unwrap_or_default();
+    let wx_v = parsed.packages.get("whisperx").cloned().unwrap_or_default();
+    let fw_v = parsed
+        .packages
+        .get("faster-whisper")
+        .cloned()
+        .unwrap_or_default();
+    let ct_v = parsed.packages.get("ctranslate2").cloned().unwrap_or_default();
+    let ct_types = if parsed.ctranslate2_compute_types.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parsed.ctranslate2_compute_types.join(","))
+    };
+    let summary = format!(
+        "py={} | torch={} | whisperx={} | faster-whisper={} | ctranslate2={} | cuda={} | ct2_cuda={}{}",
+        if parsed.python_version.is_empty() { "?" } else { &parsed.python_version },
+        if torch_v.is_empty() { "?" } else { &torch_v },
+        if wx_v.is_empty() { "?" } else { &wx_v },
+        if fw_v.is_empty() { "?" } else { &fw_v },
+        if ct_v.is_empty() { "?" } else { &ct_v },
+        parsed.torch_kernel_ok,
+        parsed.ctranslate2_cuda_ok,
+        ct_types,
+    );
+    Some(InstalledRuntimeCheck {
+        summary,
+        torch_cuda_version: parsed.torch_cuda_version.filter(|s| !s.trim().is_empty()),
+        cuda_available: parsed.torch_cuda_available && parsed.torch_kernel_ok && parsed.ctranslate2_cuda_ok,
+        cuda_kernel_ok: parsed.torch_kernel_ok,
+        ctranslate2_cuda_ok: parsed.ctranslate2_cuda_ok,
+        cuda_error: parsed.cuda_error.filter(|s| !s.trim().is_empty()),
+        ffmpeg_ok: parsed.ffmpeg_ok,
+        versions_ok: parsed.versions_ok,
+        missing_or_outdated: parsed.missing_or_outdated,
+        packages: parsed.packages,
+    })
+}
 
 fn verify_python_environment_detailed(
     python_exe: &str,
     backend_dir: &Path,
-) -> Result<String, String> {
+) -> Result<InstalledRuntimeCheck, String> {
     let mut cmd = Command::new(python_exe);
     if backend_dir.is_dir() {
         cmd.current_dir(backend_dir);
@@ -904,24 +1156,26 @@ fn verify_python_environment_detailed(
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
 
-    if out.status.success() && stdout.contains("OK|") {
-        Ok(stdout)
-    } else {
-        let mut detail = String::new();
-        if !stderr.is_empty() {
-            detail.push_str(&stderr);
+    if out.status.success() {
+        if let Some(parsed) = parse_runtime_probe_json("ENV_JSON:", &stdout) {
+            return Ok(parsed);
         }
-        if !stdout.is_empty() {
-            if !detail.is_empty() {
-                detail.push('\n');
-            }
-            detail.push_str(&stdout);
-        }
-        if detail.is_empty() {
-            detail = format!("Código de salida {:?}", out.status.code());
-        }
-        Err(detail)
     }
+
+    let mut detail = String::new();
+    if !stderr.is_empty() {
+        detail.push_str(&stderr);
+    }
+    if !stdout.is_empty() {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(&stdout);
+    }
+    if detail.is_empty() {
+        detail = format!("Código de salida {:?}", out.status.code());
+    }
+    Err(detail)
 }
 
 fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, String> {
@@ -936,35 +1190,10 @@ fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, S
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
 
-    if let Some(marker_line) = stdout.lines().find(|l| l.contains("RUNTIME_OK|")) {
-        let mut torch_cuda_version: Option<String> = None;
-        let mut cuda_available = false;
-        let mut cuda_kernel_ok = false;
-        let mut cuda_error: Option<String> = None;
-
-        for part in marker_line.split('|') {
-            if let Some(v) = part.strip_prefix("cuda_ver=") {
-                if !v.trim().is_empty() && v.trim() != "None" {
-                    torch_cuda_version = Some(v.trim().to_string());
-                }
-            } else if let Some(v) = part.strip_prefix("cuda=") {
-                cuda_available = v.trim() == "True";
-            } else if let Some(v) = part.strip_prefix("kernel=") {
-                cuda_kernel_ok = v.trim() == "True";
-            } else if let Some(v) = part.strip_prefix("err=") {
-                if !v.trim().is_empty() {
-                    cuda_error = Some(v.trim().to_string());
-                }
-            }
+    if out.status.success() {
+        if let Some(parsed) = parse_runtime_probe_json("RUNTIME_JSON:", &stdout) {
+            return Ok(parsed);
         }
-
-        return Ok(InstalledRuntimeCheck {
-            summary: marker_line.to_string(),
-            torch_cuda_version,
-            cuda_available,
-            cuda_kernel_ok,
-            cuda_error,
-        });
     }
 
     let combined = if !stderr.is_empty() {
@@ -979,6 +1208,52 @@ fn verify_installed_runtime(python_exe: &str) -> Result<InstalledRuntimeCheck, S
         "La verificación final de Python/WhisperX falló.{}\n\nDetalle técnico:\n{}",
         hint, combined
     ))
+}
+
+fn env_manifest_path_for_python(python_exe: &str) -> Option<PathBuf> {
+    let py = Path::new(python_exe);
+    let parent = py.parent()?;
+    let env_root = if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("Scripts") || n.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false)
+    {
+        parent.parent()?
+    } else {
+        parent
+    };
+    Some(env_root.join(ENV_MANIFEST_FILENAME))
+}
+
+fn read_env_manifest(manifest_path: &Path) -> Option<EnvManifest> {
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_env_manifest(manifest_path: &Path, manifest: &EnvManifest) -> Result<(), String> {
+    let txt = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+    std::fs::write(manifest_path, txt).map_err(|e| e.to_string())
+}
+
+fn evaluate_env_manifest_mismatch(
+    manifest: &EnvManifest,
+    gpu: &NvidiaGpuProbe,
+) -> Option<String> {
+    if manifest.schema_version != ENV_MANIFEST_SCHEMA_VERSION {
+        return Some(format!(
+            "El esquema de dependencias del entorno ({}) está desactualizado respecto a esta versión de la app ({}).",
+            manifest.schema_version, ENV_MANIFEST_SCHEMA_VERSION
+        ));
+    }
+    let expected_profile = resolve_hardware_profile_id(gpu);
+    if manifest.profile_id != expected_profile {
+        return Some(format!(
+            "El entorno Python instalado corresponde al perfil '{}', pero el hardware/driver actual requiere '{}'.",
+            manifest.profile_id, expected_profile
+        ));
+    }
+    None
 }
 
 fn classify_install_error(raw: &str) -> String {
@@ -1380,24 +1655,114 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
         preflight_issues,
     ) = tokio::task::spawn_blocking(move || {
         let candidate = resolve_python_executable();
-        let ready = verify_python_environment_fast(&candidate);
+        let fast_ready = verify_python_environment_fast(&candidate);
+        let gpu = detect_nvidia_gpu();
+        let expects_cuda = resolve_hardware_profile_id(&gpu) != "cpu";
+
+        let mut ready = fast_ready;
+        let mut cuda_ok = !expects_cuda;
+        let mut env_issue: Option<DiagnosticCheck> = None;
+
+        if fast_ready {
+            let manifest_mismatch = env_manifest_path_for_python(&candidate)
+                .and_then(|p| read_env_manifest(&p))
+                .and_then(|m| evaluate_env_manifest_mismatch(&m, &gpu));
+
+            match verify_installed_runtime(&candidate) {
+                Ok(rt) => {
+                    if !rt.versions_ok {
+                        ready = false;
+                        cuda_ok = false;
+                        env_issue = Some(DiagnosticCheck {
+                            id: "python_env_outdated".to_string(),
+                            category: "Motor IA".to_string(),
+                            title: "Entorno Python desactualizado".to_string(),
+                            status: "error".to_string(),
+                            summary: format!(
+                                "El entorno Python ({}) tiene paquetes incompatibles o antiguos: {}.",
+                                candidate,
+                                rt.missing_or_outdated.join(", ")
+                            ),
+                            impact: Some(
+                                "La transcripción puede fallar por incompatibilidad de API (p. ej. progress_callback o modelos turbo)."
+                                    .to_string(),
+                            ),
+                            remediation: Some(
+                                "Pulsa 'Instalar/Reparar' para crear un entorno limpio con las versiones verificadas.".to_string(),
+                            ),
+                            repair_action: Some("repair_python".to_string()),
+                            repair_label: Some("Reinstalar entorno limpio".to_string()),
+                            repair_command: None,
+                        });
+                    } else if let Some(mismatch_msg) = manifest_mismatch {
+                        cuda_ok = if expects_cuda {
+                            rt.cuda_available && rt.cuda_kernel_ok && rt.ctranslate2_cuda_ok
+                        } else {
+                            true
+                        };
+                        env_issue = Some(DiagnosticCheck {
+                            id: "python_env_mismatch".to_string(),
+                            category: "Motor IA".to_string(),
+                            title: "Cambio de hardware o perfil detectado".to_string(),
+                            status: "warning".to_string(),
+                            summary: mismatch_msg,
+                            impact: Some(
+                                "Las dependencias instaladas no coinciden con el hardware/perfil actual de este equipo."
+                                    .to_string(),
+                            ),
+                            remediation: Some(
+                                "Pulsa 'Reinstalar entorno limpio' para ajustar PyTorch y WhisperX a tu hardware actual."
+                                    .to_string(),
+                            ),
+                            repair_action: Some("repair_python".to_string()),
+                            repair_label: Some("Reinstalar entorno limpio".to_string()),
+                            repair_command: None,
+                        });
+                    } else if expects_cuda {
+                        cuda_ok = rt.cuda_available
+                            && rt.cuda_kernel_ok
+                            && rt.ctranslate2_cuda_ok
+                            && is_python_cuda_ready_for_gpu(&candidate, &gpu);
+                    } else {
+                        cuda_ok = true;
+                    }
+                }
+                Err(err) => {
+                    ready = false;
+                    cuda_ok = !expects_cuda;
+                    env_issue = Some(DiagnosticCheck {
+                        id: "python_env_broken".to_string(),
+                        category: "Motor IA".to_string(),
+                        title: "Entorno Python dañado".to_string(),
+                        status: "error".to_string(),
+                        summary: format!("Fallo verificando {} -> {}", candidate, err),
+                        impact: Some(
+                            "El entorno Python actual no supera la comprobación completa de PyTorch/CTranslate2/WhisperX."
+                                .to_string(),
+                        ),
+                        remediation: Some(
+                            "Reinstala el entorno limpio desde el asistente inicial o Diagnóstico."
+                                .to_string(),
+                        ),
+                        repair_action: Some("repair_python".to_string()),
+                        repair_label: Some("Reinstalar entorno limpio".to_string()),
+                        repair_command: None,
+                    });
+                }
+            }
+        }
+
         let sherpa_pkg_ready = if ready {
             check_sherpa_package_installed(&candidate)
         } else {
             false
         };
         let sherpa_models_ok = are_sherpa_models_ready_in(&app_data_dir());
-        let gpu = detect_nvidia_gpu();
-        let cuda_ok = if ready {
-            is_python_cuda_ready_for_gpu(&candidate, &gpu)
-        } else {
-            gpu.name.is_none()
-        };
         let uv_ok = find_uv_executable(&app_clone, false).is_some();
 
         let os_check = check_os_runtime_dependencies();
         let audio_check = check_audio_subsystem();
-        let (disk_mb, disk_check) = check_disk_space(gpu.name.is_some(), ready && cuda_ok);
+        let (disk_mb, disk_check) = check_disk_space(expects_cuda, ready && cuda_ok);
         let gpu_check = check_gpu_probe(&gpu);
 
         let mut issues = Vec::new();
@@ -1405,6 +1770,9 @@ pub async fn get_setup_status(app: &AppHandle, port: u16) -> Result<SetupStatus,
             if chk.status != "ok" {
                 issues.push(chk);
             }
+        }
+        if let Some(ei) = env_issue {
+            issues.push(ei);
         }
 
         (
@@ -1542,59 +1910,83 @@ pub async fn run_system_diagnostics(
             });
         }
 
-        // Detailed Python + FFmpeg probe
+        // Detailed Python + FFmpeg + CTranslate2 + Manifest probe
         if py_fast_ok {
+            let expects_cuda = resolve_hardware_profile_id(&gpu) != "cpu";
+            let manifest_mismatch = env_manifest_path_for_python(&py_candidate)
+                .and_then(|p| read_env_manifest(&p))
+                .and_then(|m| evaluate_env_manifest_mismatch(&m, &gpu));
+
             match verify_python_environment_detailed(&py_candidate, &backend_dir) {
-                Ok(info) => {
-                    let has_cuda = info.contains("cuda=True") && info.contains("kernel=True");
-                    let has_ffmpeg = info.contains("ffmpeg=True");
-                    let cuda_missing = gpu.name.is_some() && !has_cuda;
+                Ok(rt) => {
+                    let has_cuda = rt.cuda_available && rt.cuda_kernel_ok && rt.ctranslate2_cuda_ok;
+                    let cuda_missing = expects_cuda && !has_cuda;
+                    let outdated = !rt.versions_ok;
+
+                    let (status, impact, remediation, repair_action, repair_label) = if outdated {
+                        (
+                            "error".to_string(),
+                            Some(format!(
+                                "Versiones obsoletas o incompatibles detectadas ({}). Pueden provocar errores en transcripción como progress_callback o falta de modelos turbo.",
+                                rt.missing_or_outdated.join(", ")
+                            )),
+                            Some("Pulsa 'Reinstalar entorno limpio' para crear un entorno aislado con WhisperX >= 3.8.4, faster-whisper >= 1.1.0 y PyTorch compatible.".to_string()),
+                            Some("repair_python".to_string()),
+                            Some("Reinstalar entorno limpio".to_string()),
+                        )
+                    } else if cuda_missing {
+                        let detail = rt
+                            .cuda_error
+                            .clone()
+                            .unwrap_or_else(|| "CUDA no activo en PyTorch o CTranslate2".to_string());
+                        (
+                            "warning".to_string(),
+                            Some(format!(
+                                "Tienes una GPU NVIDIA compatible con CUDA 12, pero la aceleración CUDA completa no está activa ({}). Las transcripciones irán en CPU.",
+                                detail
+                            )),
+                            Some("Pulsa 'Reparar soporte CUDA' para reinstalar de forma limpia PyTorch, CTranslate2/cuBLAS/cuDNN y WhisperX para tu GPU.".to_string()),
+                            Some("repair_python".to_string()),
+                            Some("Reparar soporte CUDA".to_string()),
+                        )
+                    } else if let Some(ref mismatch_msg) = manifest_mismatch {
+                        (
+                            "warning".to_string(),
+                            Some(format!(
+                                "{} Es recomendable regenerar el entorno limpio para asegurar coherencia con el equipo.",
+                                mismatch_msg
+                            )),
+                            Some("Pulsa 'Reinstalar entorno limpio' para alinear las dependencias con el perfil actual.".to_string()),
+                            Some("repair_python".to_string()),
+                            Some("Reinstalar entorno limpio".to_string()),
+                        )
+                    } else {
+                        ("ok".to_string(), None, None, None, None)
+                    };
+
                     checks.push(DiagnosticCheck {
                         id: "python_env".to_string(),
                         category: "Motor IA".to_string(),
                         title: "Entorno Python, PyTorch y WhisperX".to_string(),
-                        status: if cuda_missing {
-                            "warning".to_string()
-                        } else {
-                            "ok".to_string()
-                        },
-                        summary: format!("Intérprete válido ({}) -> {}", py_candidate, info),
-                        impact: if cuda_missing {
-                            Some(
-                                "Tienes una GPU NVIDIA disponible, pero PyTorch no está ejecutando kernels CUDA; las transcripciones funcionarán en CPU (mucho más lentas)."
-                                    .to_string(),
-                            )
-                        } else {
-                            None
-                        },
-                        remediation: if cuda_missing {
-                            Some("Pulsa 'Reparar soporte CUDA' para reinstalar conjuntamente PyTorch, TorchVision y TorchAudio desde el canal CUDA compatible con tu GPU.".to_string())
-                        } else {
-                            None
-                        },
-                        repair_action: if cuda_missing {
-                            Some("repair_python".to_string())
-                        } else {
-                            None
-                        },
-                        repair_label: if cuda_missing {
-                            Some("Reparar soporte CUDA".to_string())
-                        } else {
-                            None
-                        },
+                        status,
+                        summary: format!("Intérprete válido ({}) -> {}", py_candidate, rt.summary),
+                        impact,
+                        remediation,
+                        repair_action,
+                        repair_label,
                         repair_command: None,
                     });
                     checks.push(DiagnosticCheck {
                         id: "ffmpeg".to_string(),
                         category: "Motor IA".to_string(),
                         title: "Decodificador de audio FFmpeg".to_string(),
-                        status: if has_ffmpeg { "ok".to_string() } else { "error".to_string() },
-                        summary: if has_ffmpeg {
+                        status: if rt.ffmpeg_ok { "ok".to_string() } else { "error".to_string() },
+                        summary: if rt.ffmpeg_ok {
                             "FFmpeg disponible en el sistema o embebido vía imageio-ffmpeg.".to_string()
                         } else {
                             "No se encontró FFmpeg en PATH ni en imageio-ffmpeg.".to_string()
                         },
-                        impact: if has_ffmpeg {
+                        impact: if rt.ffmpeg_ok {
                             None
                         } else {
                             Some(
@@ -1602,17 +1994,17 @@ pub async fn run_system_diagnostics(
                                     .to_string(),
                             )
                         },
-                        remediation: if has_ffmpeg {
+                        remediation: if rt.ffmpeg_ok {
                             None
                         } else {
                             Some("Pulsa 'Reparar FFmpeg' para instalar imageio-ffmpeg en el entorno Python aislado, o instala ffmpeg en tu sistema.".to_string())
                         },
-                        repair_action: if has_ffmpeg {
+                        repair_action: if rt.ffmpeg_ok {
                             None
                         } else {
                             Some("repair_python".to_string())
                         },
-                        repair_label: if has_ffmpeg {
+                        repair_label: if rt.ffmpeg_ok {
                             None
                         } else {
                             Some("Reparar FFmpeg".to_string())
@@ -2045,6 +2437,64 @@ fn run_streaming_command(
     Ok(())
 }
 
+fn venv_python_in_dir(venv_dir: &Path) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin").join("python")
+    }
+}
+
+fn rename_dir_with_retries(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+fn swap_staging_venv(staging_dir: &Path, venv_dir: &Path) -> Result<(), String> {
+    let backup_dir = venv_dir.with_file_name("venv.backup");
+    if backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+
+    let had_existing = venv_dir.exists();
+    if had_existing {
+        rename_dir_with_retries(venv_dir, &backup_dir).map_err(|e| {
+            format!(
+                "No se pudo apartar el entorno Python anterior ({}): {}. Cierra procesos python activos o revisa si el antivirus bloquea la carpeta.",
+                venv_dir.display(),
+                e
+            )
+        })?;
+    }
+
+    if let Err(e) = rename_dir_with_retries(staging_dir, venv_dir) {
+        if had_existing && backup_dir.exists() {
+            let _ = rename_dir_with_retries(&backup_dir, venv_dir);
+        }
+        return Err(format!(
+            "No se pudo activar el nuevo entorno Python en {}: {}",
+            venv_dir.display(),
+            e
+        ));
+    }
+
+    if backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
+}
+
 pub async fn install_python_backend(
     app: AppHandle,
     backend_state: Arc<BackendState>,
@@ -2104,9 +2554,11 @@ pub async fn install_python_backend(
             None,
         );
         let gpu = detect_nvidia_gpu();
-        let has_cuda = gpu.name.is_some();
+        let profile_id = resolve_hardware_profile_id(&gpu);
+        let expects_cuda = profile_id != "cpu";
+        let has_nvidia_hw = gpu.name.is_some();
 
-        let (_, disk_chk) = check_disk_space(has_cuda, false);
+        let (_, disk_chk) = check_disk_space(expects_cuda, false);
         if disk_chk.status == "error" {
             return Err(format!(
                 "{}\n{}",
@@ -2125,16 +2577,17 @@ pub async fn install_python_backend(
                 .map(|c| format!(", sm_{}", c.replace('.', "")))
                 .unwrap_or_default();
             format!(
-                "GPU NVIDIA detectada: {} ({} MiB VRAM{}, driver {}) -> canal PyTorch seleccionado: {} (alternativas: {})",
+                "GPU NVIDIA detectada: {} ({} MiB VRAM{}, driver {}) -> perfil '{}' (canal PyTorch: {}, alternativas: {})",
                 g,
                 gpu.vram_mb.unwrap_or(0),
                 cap_label,
                 gpu.driver_version.as_deref().unwrap_or("N/D"),
+                profile_id,
                 primary_backend,
                 backend_candidates.join(" -> ")
             )
         } else {
-            "Sin GPU NVIDIA detectada -> se instalará PyTorch ligero optimizado para CPU".to_string()
+            "Sin GPU NVIDIA detectada -> perfil 'cpu' con PyTorch ligero".to_string()
         };
         emit_progress(
             &app_clone,
@@ -2145,59 +2598,56 @@ pub async fn install_python_backend(
             Some(hw_log.clone()),
         );
 
-        // 2. Create isolated Python 3.11 venv via uv
         let venv_dir = managed_venv_dir();
         if let Some(parent) = venv_dir.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let venv_str = venv_dir.to_string_lossy().to_string();
-        let venv_exp = format!(
-            "Descargando Python 3.11 portable y creando un entorno aislado en {} (sin alterar otros programas).",
-            venv_str
-        );
-        emit_progress(
-            &app_clone,
-            "venv",
-            25.0,
-            "Creando entorno Python 3.11 aislado",
-            &venv_exp,
-            Some(format!("uv venv {} --python 3.11 --seed", venv_str)),
-        );
-        run_streaming_command(
-            &app_clone,
-            "venv",
-            32.0,
-            "Creando entorno Python 3.11 aislado",
-            &venv_exp,
-            &uv_path,
-            &[
-                "venv".to_string(),
-                venv_str.clone(),
-                "--python".to_string(),
-                "3.11".to_string(),
-                "--seed".to_string(),
-                "--allow-existing".to_string(),
-            ],
-        )?;
+        let staging_dir = venv_dir.with_file_name("venv.staging");
+        let staging_str = staging_dir.to_string_lossy().to_string();
+        let staging_python = venv_python_in_dir(&staging_dir);
+        let staging_py_str = staging_python.to_string_lossy().to_string();
 
         let venv_python = managed_venv_python();
         let venv_py_str = venv_python.to_string_lossy().to_string();
 
-        // Check if existing venv has healthy PyTorch + TorchVision + Transformers + CUDA runtime
-        // so we force reinstalling the PyTorch trio whenever any wheel or ABI is broken/mismatched.
-        let existing_runtime_healthy = venv_python.exists()
-            && (!has_cuda || is_python_cuda_ready_for_gpu(&venv_py_str, &gpu))
-            && verify_installed_runtime(&venv_py_str)
-                .map(|rt| !has_cuda || (rt.cuda_available && rt.cuda_kernel_ok))
-                .unwrap_or(false);
-
-        // 3. Install PyTorch + TorchVision + TorchAudio + WhisperX + backend requirements in a unified resolution pass
-        // with automatic fallback across compatible CUDA channels if a channel fails resolution or GPU kernel verification.
+        // 2 & 3. Build a clean isolated environment per candidate inside venv.staging
+        // so stale wheels or mixed CUDA channels never contaminate the resolution.
         let mut last_error: Option<String> = None;
-        let mut verified_runtime: Option<InstalledRuntimeCheck> = None;
+        let mut verified_runtime: Option<(&'static str, InstalledRuntimeCheck)> = None;
+        let ai_specs = ai_package_specs();
 
         for (idx, &torch_backend) in backend_candidates.iter().enumerate() {
-            let force_reinstall_torch = idx > 0 || !existing_runtime_healthy;
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+
+            let venv_exp = format!(
+                "Preparando entorno Python 3.11 limpio para perfil '{}' ({})...",
+                profile_id, torch_backend
+            );
+            emit_progress(
+                &app_clone,
+                "venv",
+                25.0 + (idx as f32 * 5.0).min(10.0),
+                "Creando entorno Python 3.11 limpio",
+                &venv_exp,
+                Some(format!("uv venv {} --python 3.11 --seed", staging_str)),
+            );
+            run_streaming_command(
+                &app_clone,
+                "venv",
+                32.0,
+                "Creando entorno Python 3.11 limpio",
+                &venv_exp,
+                &uv_path,
+                &[
+                    "venv".to_string(),
+                    staging_str.clone(),
+                    "--python".to_string(),
+                    "3.11".to_string(),
+                    "--seed".to_string(),
+                ],
+            )?;
 
             let install_title = if torch_backend == "cpu" {
                 "Instalando PyTorch (CPU) y WhisperX".to_string()
@@ -2211,37 +2661,30 @@ pub async fn install_python_backend(
             };
 
             let install_exp = if torch_backend == "cpu" {
-                "Instalando PyTorch optimizado para CPU, WhisperX, PyAnnote (diarización), FastAPI y FFmpeg embebido.".to_string()
+                "Instalando PyTorch optimizado para CPU, WhisperX >= 3.8.4, faster-whisper, CTranslate2, Sherpa-ONNX y FFmpeg embebido.".to_string()
             } else {
                 format!(
-                    "Resolviendo conjuntamente PyTorch + TorchVision + TorchAudio ({}) con la versión exacta requerida por WhisperX, PyAnnote y FFmpeg embebido.",
+                    "Resolviendo desde cero PyTorch ({}) + WhisperX >= 3.8.4 + CTranslate2/cuBLAS/cuDNN + Sherpa-ONNX + FFmpeg.",
                     torch_backend
                 )
             };
 
+            let [torch_spec, torchvision_spec, torchaudio_spec] =
+                torch_package_specs(torch_backend);
             let mut pip_args = vec![
                 "pip".to_string(),
                 "install".to_string(),
                 "--python".to_string(),
-                venv_py_str.clone(),
+                staging_py_str.clone(),
                 format!("--torch-backend={}", torch_backend),
-            ];
-            if force_reinstall_torch {
-                for pkg in ["torch", "torchvision", "torchaudio"] {
-                    pip_args.push("--reinstall-package".to_string());
-                    pip_args.push(pkg.to_string());
-                }
-            }
-            let [torch_spec, torchvision_spec, torchaudio_spec] =
-                torch_package_specs(torch_backend);
-            pip_args.extend([
                 torch_spec.to_string(),
                 torchvision_spec.to_string(),
                 torchaudio_spec.to_string(),
-                "whisperx".to_string(),
-                "-r".to_string(),
-                req_path.to_string_lossy().to_string(),
-            ]);
+            ];
+            for spec in ai_specs {
+                pip_args.push(spec.to_string());
+            }
+            pip_args.extend(["-r".to_string(), req_path.to_string_lossy().to_string()]);
 
             emit_progress(
                 &app_clone,
@@ -2250,16 +2693,12 @@ pub async fn install_python_backend(
                 &install_title,
                 &install_exp,
                 Some(format!(
-                    "uv pip install --torch-backend={} {}{} {} {} whisperx -r requirements.txt",
+                    "uv pip install --torch-backend={} {} {} {} {} -r requirements.txt",
                     torch_backend,
-                    if force_reinstall_torch {
-                        "--reinstall-package torch/torchvision/torchaudio "
-                    } else {
-                        ""
-                    },
                     torch_spec,
                     torchvision_spec,
-                    torchaudio_spec
+                    torchaudio_spec,
+                    ai_specs.join(" "),
                 )),
             );
 
@@ -2285,31 +2724,52 @@ pub async fn install_python_backend(
                     )),
                 );
                 last_error = Some(step_err);
+                let _ = std::fs::remove_dir_all(&staging_dir);
                 continue;
             }
 
-            // 4. Verify core imports AND real CUDA kernel execution on the GPU
+            // 4. Verify core imports, minimum versions, PyTorch CUDA AND CTranslate2 CUDA
             emit_progress(
                 &app_clone,
                 "verify",
                 90.0,
-                "Verificando motor e instrucciones GPU",
-                "Comprobando carga de WhisperX, PyTorch y ejecución real en hardware.",
+                "Verificando motor, versiones y GPU",
+                "Comprobando versiones de WhisperX/faster-whisper/CTranslate2, PyTorch y ejecución real en CUDA.",
                 Some(format!("Verificando runtime con backend {}...", torch_backend)),
             );
 
-            match verify_installed_runtime(&venv_py_str) {
+            match verify_installed_runtime(&staging_py_str) {
                 Ok(rt) => {
-                    if torch_backend == "cpu" || (rt.cuda_available && rt.cuda_kernel_ok) {
-                        verified_runtime = Some(rt);
+                    if !rt.versions_ok {
+                        let ver_err = format!(
+                            "El canal {} resolvió versiones incompatibles o desactualizadas ({}).",
+                            torch_backend,
+                            rt.missing_or_outdated.join(", ")
+                        );
+                        emit_progress(
+                            &app_clone,
+                            "verify",
+                            91.0,
+                            "Versiones incompatibles detectadas",
+                            &ver_err,
+                            Some(ver_err.clone()),
+                        );
+                        last_error = Some(ver_err);
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                        continue;
+                    }
+
+                    if torch_backend == "cpu"
+                        || (rt.cuda_available && rt.cuda_kernel_ok && rt.ctranslate2_cuda_ok)
+                    {
+                        verified_runtime = Some((torch_backend, rt));
                         break;
                     }
 
-                    // Installed cleanly, but CUDA runtime/kernel did not activate on this channel
                     let reason = rt.cuda_error.clone().unwrap_or_else(|| {
                         format!(
-                            "cuda_ver={:?}, cuda_available={}, kernel_ok={}",
-                            rt.torch_cuda_version, rt.cuda_available, rt.cuda_kernel_ok
+                            "cuda_ver={:?}, torch_kernel={}, ct2_cuda={}",
+                            rt.torch_cuda_version, rt.cuda_kernel_ok, rt.ctranslate2_cuda_ok
                         )
                     });
                     emit_progress(
@@ -2318,30 +2778,66 @@ pub async fn install_python_backend(
                         92.0,
                         "Verificando compatibilidad CUDA",
                         &format!(
-                            "El canal {} instaló PyTorch ({}), pero CUDA no quedó activo ({}).",
-                            torch_backend,
-                            rt.summary,
-                            reason
+                            "El canal {} instaló el entorno ({}), pero CUDA no quedó operativo en PyTorch/CTranslate2 ({}).",
+                            torch_backend, rt.summary, reason
                         ),
                         Some(format!(
-                            "Canal {} sin kernel CUDA activo ({})",
+                            "Canal {} sin CUDA completo ({})",
                             torch_backend, reason
                         )),
                     );
-                    // Keep as fallback in case the OS driver needs an update/reboot, while trying remaining candidates
-                    verified_runtime = Some(rt);
+                    last_error = Some(format!(
+                        "El canal {} no pudo activar CUDA completo: {}",
+                        torch_backend, reason
+                    ));
+                    if idx + 1 == backend_candidates.len() {
+                        // Keep last valid clean installation so driver update/reboot activates CUDA without re-downloading
+                        verified_runtime = Some((torch_backend, rt));
+                    } else {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                    }
                 }
                 Err(ver_err) => {
                     last_error = Some(ver_err);
+                    let _ = std::fs::remove_dir_all(&staging_dir);
                 }
             }
         }
 
-        let Some(final_rt) = verified_runtime else {
+        let Some((chosen_backend, final_rt)) = verified_runtime else {
+            let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(last_error.unwrap_or_else(|| {
                 "No se pudo completar ni verificar la instalación de PyTorch y WhisperX.".to_string()
             }));
         };
+
+        let manifest = EnvManifest {
+            schema_version: ENV_MANIFEST_SCHEMA_VERSION,
+            app_version: app_clone.package_info().version.to_string(),
+            profile_id: profile_id.to_string(),
+            torch_backend: chosen_backend.to_string(),
+            gpu_name: gpu.name.clone(),
+            compute_cap: gpu.compute_cap.clone(),
+            driver_major: parse_driver_major(gpu.driver_version.as_deref()),
+            packages: final_rt.packages.clone(),
+        };
+        if let Err(m_err) = write_env_manifest(&staging_dir.join(ENV_MANIFEST_FILENAME), &manifest) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(format!("No se pudo guardar el manifiesto del entorno: {}", m_err));
+        }
+
+        emit_progress(
+            &app_clone,
+            "verify",
+            96.0,
+            "Activando entorno verificado",
+            "Sustituyendo de forma atómica el entorno Python por la nueva instalación verificada...",
+            None,
+        );
+        if let Err(swap_err) = swap_staging_venv(&staging_dir, &venv_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(swap_err);
+        }
 
         let mut settings_map = read_settings_json();
         settings_map.insert(
@@ -2350,13 +2846,19 @@ pub async fn install_python_backend(
         );
         write_settings_json(&settings_map)?;
 
-        let done_msg = if has_cuda && final_rt.cuda_available && final_rt.cuda_kernel_ok {
+        let done_msg = if expects_cuda
+            && final_rt.cuda_available
+            && final_rt.cuda_kernel_ok
+            && final_rt.ctranslate2_cuda_ok
+        {
             format!(
-                "El backend local está listo con aceleración GPU CUDA {} verificada.",
+                "El backend local está listo con aceleración GPU CUDA {} verificada (PyTorch + CTranslate2).",
                 final_rt.torch_cuda_version.as_deref().unwrap_or("activa")
             )
-        } else if has_cuda {
-            "Motor instalado (aviso: tu controlador NVIDIA actual no activó CUDA; actualiza el driver de NVIDIA o reinicia Windows si acabas de actualizarlo).".to_string()
+        } else if expects_cuda {
+            "Entorno instalado (aviso: tu controlador NVIDIA actual no activó CUDA en PyTorch/CTranslate2; actualiza el driver de NVIDIA o reinicia Windows si acabas de actualizarlo).".to_string()
+        } else if has_nvidia_hw {
+            "Entorno instalado en modo CPU (tu GPU o versión actual de driver NVIDIA no es compatible con CUDA 12 moderno).".to_string()
         } else {
             "El backend local está listo para transcribir tus reuniones en modo CPU.".to_string()
         };
@@ -2730,10 +3232,12 @@ mod tests {
             compute_cap: Some("12.0".to_string()),
         };
         assert!(rtx5060.is_blackwell_or_newer());
+        assert_eq!(resolve_hardware_profile_id(&rtx5060), "cuda128");
         let backends = select_cuda_backend_candidates(&rtx5060);
         assert_eq!(backends[0], "cu128");
         assert!(backends.contains(&"cu129"));
         assert!(!backends.contains(&"cu126"));
+        assert!(!backends.contains(&"cu130"));
     }
 
     #[test]
@@ -2745,18 +3249,108 @@ mod tests {
             compute_cap: Some("8.9".to_string()),
         };
         assert!(!rtx4070.is_blackwell_or_newer());
+        assert_eq!(resolve_hardware_profile_id(&rtx4070), "cuda126");
         assert_eq!(select_cuda_backend_candidates(&rtx4070)[0], "cu126");
 
-        let legacy = NvidiaGpuProbe {
+        // Legacy driver (<525/528) cannot run CUDA 12 CTranslate2 >=4.5 -> clean CPU profile instead of broken cu118 downgrade
+        let legacy_drv = NvidiaGpuProbe {
             name: Some("NVIDIA GeForce GTX 1060".to_string()),
             vram_mb: Some(6144),
             driver_version: Some("472.12".to_string()),
             compute_cap: Some("6.1".to_string()),
         };
-        assert_eq!(select_cuda_backend_candidates(&legacy), vec!["cu118", "cpu"]);
+        assert_eq!(resolve_hardware_profile_id(&legacy_drv), "cpu");
+        assert_eq!(select_cuda_backend_candidates(&legacy_drv), vec!["cpu"]);
+
+        // Pre-Pascal (Maxwell sm_52) is unsupported by CUDA 12 CTranslate2 -> clean CPU profile
+        let maxwell = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce GTX 970".to_string()),
+            vram_mb: Some(4096),
+            driver_version: Some("560.94".to_string()),
+            compute_cap: Some("5.2".to_string()),
+        };
+        assert!(maxwell.is_pre_pascal());
+        assert_eq!(resolve_hardware_profile_id(&maxwell), "cpu");
+        assert_eq!(select_cuda_backend_candidates(&maxwell), vec!["cpu"]);
+        let maxwell_chk = check_gpu_probe(&maxwell);
+        assert_eq!(maxwell_chk.status, "warning");
+        assert!(maxwell_chk.summary.contains("Pascal"));
 
         let no_gpu = NvidiaGpuProbe::default();
+        assert_eq!(resolve_hardware_profile_id(&no_gpu), "cpu");
         assert_eq!(select_cuda_backend_candidates(&no_gpu), vec!["cpu"]);
+    }
+
+    #[test]
+    fn parse_nvidia_smi_csv_picks_best_gpu_and_ignores_na() {
+        let csv = "NVIDIA GeForce GT 710, 2048, 470.12, 3.5\nNVIDIA GeForce RTX 4080, 16384, 572.16, 8.9\n";
+        let best = parse_nvidia_smi_csv(csv);
+        assert_eq!(best.name.as_deref(), Some("NVIDIA GeForce RTX 4080"));
+        assert_eq!(best.vram_mb, Some(16384));
+        assert_eq!(best.compute_cap.as_deref(), Some("8.9"));
+        assert_eq!(resolve_hardware_profile_id(&best), "cuda128");
+    }
+
+    #[test]
+    fn runtime_probe_json_parses_ctranslate2_and_version_checks() {
+        let json_out = r#"RUNTIME_JSON:{"python_version":"3.11.10","packages":{"torch":"2.8.0+cu128","whisperx":"3.8.4","faster-whisper":"1.2.0","ctranslate2":"4.6.0"},"torch_cuda_version":"12.8","torch_cuda_available":true,"torch_kernel_ok":true,"ctranslate2_cuda_ok":false,"ctranslate2_compute_types":[],"cuda_error":"ctranslate2: Library cublas64_12.dll is not found","ffmpeg_ok":true,"versions_ok":true,"missing_or_outdated":[]}"#;
+        let parsed = parse_runtime_probe_json("RUNTIME_JSON:", json_out).expect("valid json");
+        assert!(parsed.cuda_kernel_ok);
+        assert!(!parsed.ctranslate2_cuda_ok);
+        assert!(!parsed.cuda_available);
+        assert!(parsed.versions_ok);
+        assert!(parsed.cuda_error.unwrap().contains("cublas64_12.dll"));
+
+        let outdated_out = r#"ENV_JSON:{"python_version":"3.11.10","packages":{"torch":"2.8.0+cu128","whisperx":"3.3.1","faster-whisper":"1.0.3","ctranslate2":"4.4.0"},"torch_cuda_version":"12.8","torch_cuda_available":true,"torch_kernel_ok":true,"ctranslate2_cuda_ok":true,"ctranslate2_compute_types":["float16"],"cuda_error":null,"ffmpeg_ok":true,"versions_ok":false,"missing_or_outdated":["whisperx==3.3.1 (<3.8.4)"]}"#;
+        let outdated = parse_runtime_probe_json("ENV_JSON:", outdated_out).expect("valid outdated json");
+        assert!(!outdated.versions_ok);
+        assert!(outdated.summary.contains("[float16]"));
+        assert_eq!(outdated.missing_or_outdated, vec!["whisperx==3.3.1 (<3.8.4)"]);
+    }
+
+    #[test]
+    fn env_manifest_detects_hardware_profile_and_schema_mismatch_and_swaps_staging() {
+        let tmp = TempDirGuard::new("env_manifest");
+        let venv_dir = tmp.path.join("venv");
+        let staging_dir = tmp.path.join("venv.staging");
+        std::fs::create_dir_all(&venv_dir).unwrap();
+        std::fs::write(venv_dir.join("marker.txt"), "old").unwrap();
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join("marker.txt"), "new").unwrap();
+
+        let manifest = EnvManifest {
+            schema_version: ENV_MANIFEST_SCHEMA_VERSION,
+            app_version: "0.1.0".to_string(),
+            profile_id: "cpu".to_string(),
+            torch_backend: "cpu".to_string(),
+            gpu_name: None,
+            compute_cap: None,
+            driver_major: None,
+            packages: BTreeMap::new(),
+        };
+        let manifest_path = staging_dir.join(ENV_MANIFEST_FILENAME);
+        write_env_manifest(&manifest_path, &manifest).unwrap();
+
+        swap_staging_venv(&staging_dir, &venv_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(venv_dir.join("marker.txt")).unwrap(), "new");
+        assert!(!staging_dir.exists());
+
+        let loaded = read_env_manifest(&venv_dir.join(ENV_MANIFEST_FILENAME)).unwrap();
+        assert_eq!(loaded, manifest);
+
+        // Same CPU host -> no mismatch
+        assert!(evaluate_env_manifest_mismatch(&loaded, &NvidiaGpuProbe::default()).is_none());
+
+        // Host now has RTX 4070 -> mismatch detected
+        let rtx4070 = NvidiaGpuProbe {
+            name: Some("NVIDIA GeForce RTX 4070".to_string()),
+            vram_mb: Some(12288),
+            driver_version: Some("552.22".to_string()),
+            compute_cap: Some("8.9".to_string()),
+        };
+        let mismatch = evaluate_env_manifest_mismatch(&loaded, &rtx4070).unwrap();
+        assert!(mismatch.contains("cpu"));
+        assert!(mismatch.contains("cuda126"));
     }
 
     #[test]
@@ -3161,11 +3755,19 @@ mod tests {
 
         assert_eq!(
             torch_package_specs("cu128"),
-            ["torch<2.9", "torchvision<0.24", "torchaudio<2.9"]
+            [
+                "torch>=2.8.0,<2.9.0",
+                "torchvision>=0.23.0,<0.24.0",
+                "torchaudio>=2.8.0,<2.9.0",
+            ]
         );
         assert_eq!(
             torch_package_specs("cu130"),
             ["torch", "torchvision", "torchaudio"]
+        );
+        assert_eq!(
+            ai_package_specs(),
+            ["whisperx>=3.8.4,<4.0", "faster-whisper>=1.1.0", "ctranslate2>=4.5.0"]
         );
     }
 }

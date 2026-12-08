@@ -335,6 +335,155 @@ class PipelineDispatcherTests(unittest.TestCase):
                 worker.stop()
                 worker.db._conn.close()
 
+    def test_call_with_optional_progress_handles_legacy_and_modern_signatures(self) -> None:
+        seen: list[float] = []
+
+        def _modern(x: int, progress_callback=None):
+            if progress_callback is not None:
+                progress_callback(42.0)
+            return x + 1
+
+        def _legacy(x: int):
+            return x + 2
+
+        def _wrapped_legacy(x: int, **kwargs):
+            if "progress_callback" in kwargs:
+                raise TypeError("FasterWhisperPipeline.transcribe() got an unexpected keyword argument 'progress_callback'")
+            return x + 3
+
+        def _broken_unrelated(x: int, **_kwargs):
+            raise TypeError("unsupported operand type(s)")
+
+        self.assertEqual(
+            pipeline._call_with_optional_progress(_modern, 10, progress_callback=seen.append),
+            11,
+        )
+        self.assertEqual(seen, [42.0])
+        self.assertEqual(
+            pipeline._call_with_optional_progress(_legacy, 10, progress_callback=seen.append),
+            12,
+        )
+        self.assertEqual(
+            pipeline._call_with_optional_progress(_wrapped_legacy, 10, progress_callback=seen.append),
+            13,
+        )
+        with self.assertRaises(TypeError):
+            pipeline._call_with_optional_progress(_broken_unrelated, 10, progress_callback=seen.append)
+
+    def test_process_job_succeeds_without_progress_callback_support(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            worker, _events = self._make_worker(tmp)
+            try:
+                mic_wav = tmp / "mic.wav"
+                sys_wav = tmp / "sys.wav"
+                mic_wav.write_bytes(b"RIFF")
+                sys_wav.write_bytes(b"RIFF")
+
+                fake_torch = types.ModuleType("torch")
+                fake_torch.set_num_threads = lambda _n: None  # type: ignore[attr-defined]
+                fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+
+                class _LegacyAsr:
+                    def transcribe(self, audio, batch_size=None, language=None):
+                        return {"language": language or "es", "segments": [{"start": 0.0, "end": 1.2, "text": "Prueba sin callback"}]}
+
+                def _legacy_align(segments, model_a, metadata, audio, device, return_char_alignments=False):
+                    return {
+                        "segments": [
+                            {
+                                "start": s["start"],
+                                "end": s["end"],
+                                "text": s["text"],
+                                "words": [{"word": "Prueba", "start": 0.1, "end": 0.4}],
+                            }
+                            for s in segments
+                        ]
+                    }
+
+                class _LegacyDiarizer:
+                    def __init__(self, token: str = "", device: str = "cpu") -> None:
+                        self.device = device
+
+                    def __call__(self, audio_path: str, min_speakers=None, max_speakers=None):
+                        return [{"start": 0.0, "end": 1.2, "speaker": "SPEAKER_00"}]
+
+                fake_wx = types.ModuleType("whisperx")
+                fake_wx.load_model = lambda *_a, **_kw: _LegacyAsr()  # type: ignore[attr-defined]
+                fake_wx.load_audio = lambda _p: [0.0] * 16000  # type: ignore[attr-defined]
+                fake_wx.load_align_model = lambda **_kw: (object(), {})  # type: ignore[attr-defined]
+                fake_wx.align = _legacy_align  # type: ignore[attr-defined]
+
+                fake_wx_diarize = types.ModuleType("whisperx.diarize")
+                fake_wx_diarize.DiarizationPipeline = _LegacyDiarizer  # type: ignore[attr-defined]
+                fake_wx_diarize.assign_word_speakers = lambda _d, r: {  # type: ignore[attr-defined]
+                    "segments": [{**s, "speaker": "SPEAKER_00"} for s in r.get("segments", [])]
+                }
+
+                fake_cfg = types.ModuleType("config")
+                fake_settings = types.SimpleNamespace(
+                    stt_provider="whisperx",
+                    diarization_provider="pyannote",
+                    sherpa_clustering_threshold=0.5,
+                    auto_export_txt=False,
+                    output_dir="",
+                    txt_include_timestamps=False,
+                )
+                fake_cfg.load_settings = lambda: fake_settings  # type: ignore[attr-defined]
+                fake_cfg.resolve_hf_token = lambda _s: "hf_dummy"  # type: ignore[attr-defined]
+
+                with mock.patch.dict(
+                    sys.modules,
+                    {
+                        "torch": fake_torch,
+                        "whisperx": fake_wx,
+                        "whisperx.diarize": fake_wx_diarize,
+                        "config": fake_cfg,
+                    },
+                ), mock.patch.object(
+                    pipeline, "probe_torch_cuda", return_value={"cuda_available": False, "vram_total_mb": 0, "compute_capability": None}
+                ), mock.patch.object(
+                    pipeline, "get_memory_info_mb", return_value=(8192, 16384, 50.0)
+                ), mock.patch.object(
+                    pipeline, "get_cpu_counts", return_value=(4, 8)
+                ):
+                    sess_single = worker.db.create_session("SingleLegacy", "imported", str(sys_wav), language="es", model="small")
+                    worker._process_job(
+                        pipeline.TranscriptionJob(
+                            sess_single["id"],
+                            str(sys_wav),
+                            "imported",
+                            diarization_provider="pyannote",
+                        )
+                    )
+                    detail_single = worker.db.get_session_detail(sess_single["id"])
+                    assert detail_single is not None
+                    self.assertEqual(detail_single["status"], "done")
+                    self.assertIsNone(detail_single["warning_message"])
+                    self.assertEqual(detail_single["segments"][0]["text"], "Prueba sin callback")
+
+                    sess_dual = worker.db.create_session(
+                        "DualLegacy", "dual_track", str(sys_wav), mic_audio_path=str(mic_wav), system_audio_path=str(sys_wav), language="es", model="small"
+                    )
+                    worker._process_job(
+                        pipeline.TranscriptionJob(
+                            sess_dual["id"],
+                            str(sys_wav),
+                            "dual_track",
+                            mic_audio_path=str(mic_wav),
+                            system_audio_path=str(sys_wav),
+                            local_speaker_name="Salva",
+                            diarization_provider="pyannote",
+                        )
+                    )
+                    detail_dual = worker.db.get_session_detail(sess_dual["id"])
+                    assert detail_dual is not None
+                    self.assertEqual(detail_dual["status"], "done")
+                    self.assertIsNone(detail_dual["warning_message"])
+            finally:
+                worker.stop()
+                worker.db._conn.close()
+
 
 class BackendApiProviderTests(unittest.TestCase):
     _saved_shims: dict[str, object] = {}

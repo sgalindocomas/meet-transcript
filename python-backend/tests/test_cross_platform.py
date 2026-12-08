@@ -101,6 +101,70 @@ class HardwareProfileTests(unittest.TestCase):
         self.assertEqual(profile["model"], "small")
         self.assertEqual(profile["batch_size"], 2)
 
+    def test_profile_respects_ctranslate2_compute_types_and_fw_version(self) -> None:
+        # Older faster-whisper (<1.1.0) must avoid large-v3-turbo alias; limited compute types pick int8
+        legacy_profile = hardware.compute_recommended_profile(
+            cuda_available=True,
+            vram_total_mb=8192,
+            compute_capability="8.9",
+            ram_total_mb=32768,
+            cpu_cores=8,
+            supported_compute_types=["int8", "float32"],
+            faster_whisper_version="1.0.3",
+        )
+        self.assertEqual(legacy_profile["model"], "medium")
+        self.assertEqual(legacy_profile["compute_type"], "int8")
+
+        # Modern faster-whisper (>=1.1.0) with float16 keeps large-v3-turbo
+        modern_profile = hardware.compute_recommended_profile(
+            cuda_available=True,
+            vram_total_mb=8192,
+            compute_capability="8.9",
+            ram_total_mb=32768,
+            cpu_cores=8,
+            supported_compute_types=["float16", "int8"],
+            faster_whisper_version="1.2.0",
+        )
+        self.assertEqual(modern_profile["model"], "large-v3-turbo")
+        self.assertEqual(modern_profile["compute_type"], "float16")
+
+    def test_probe_torch_cuda_disables_cuda_when_ctranslate2_cuda_fails(self) -> None:
+        import types
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.version = types.SimpleNamespace(cuda="12.8", hip=None)  # type: ignore[attr-defined]
+        fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+            is_available=lambda: True,
+            get_device_name=lambda _idx: "NVIDIA GeForce RTX 4070",
+            get_device_properties=lambda _idx: types.SimpleNamespace(total_memory=12 * 1024 * 1024 * 1024),
+            get_device_capability=lambda _idx: (8, 9),
+        )
+        class _FakeTensor:
+            def __add__(self, _other: int):
+                return self
+
+            def item(self) -> int:
+                return 1
+
+        fake_torch.zeros = lambda *_a, **_kw: _FakeTensor()  # type: ignore[attr-defined]
+
+        fake_ct2 = types.ModuleType("ctranslate2")
+        fake_ct2.get_cuda_device_count = lambda: 1  # type: ignore[attr-defined]
+
+        def _broken_types(_dev: str):
+            raise RuntimeError("Library cublas64_12.dll is not found")
+
+        fake_ct2.get_supported_compute_types = _broken_types  # type: ignore[attr-defined]
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "ctranslate2": fake_ct2}), mock.patch.object(
+            hardware, "configure_native_runtime_paths", return_value=[]
+        ):
+            info = hardware.probe_torch_cuda(force_refresh=True)
+            self.assertFalse(info["cuda_available"])
+            self.assertFalse(info["ctranslate2_cuda_ok"])
+            self.assertIn("cublas64_12.dll", str(info["cuda_error"]))
+            hardware.probe_torch_cuda(force_refresh=True)
+
     def test_gpu_monitor_cpu_fallback_snapshot(self) -> None:
         with mock.patch.object(gpu, "pynvml", None), mock.patch.object(
             gpu,

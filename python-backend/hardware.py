@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import pynvml  # provided by nvidia-ml-py
@@ -332,8 +332,32 @@ def ensure_ffmpeg_in_path() -> Optional[str]:
     return exe
 
 
+def _parse_version_tuple(raw: Optional[str]) -> Optional[Tuple[int, ...]]:
+    if not raw:
+        return None
+    parts: List[int] = []
+    for seg in str(raw).split("+", 1)[0].split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts) if parts else None
+
+
+def _pick_supported_compute_type(preferred: str, supported: Optional[Sequence[str]]) -> str:
+    if not supported:
+        return preferred
+    avail = {str(x).strip().lower() for x in supported if str(x).strip()}
+    if not avail or preferred in avail:
+        return preferred
+    for cand in ("float16", "int8_float16", "int8", "float32"):
+        if cand in avail:
+            return cand
+    return preferred
+
+
 def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
-    """Probe PyTorch CUDA capabilities once and cache to keep telemetry fast."""
+    """Probe PyTorch + CTranslate2 CUDA capabilities once and cache to keep telemetry fast."""
     global _TORCH_PROBE_CACHE
     with _TORCH_PROBE_LOCK:
         if _TORCH_PROBE_CACHE is not None and not force_refresh:
@@ -349,7 +373,25 @@ def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
             "vram_total_mb": 0,
             "compute_capability": None,
             "rocm": False,
+            "ctranslate2_cuda_ok": False,
+            "ctranslate2_compute_types": [],
+            "faster_whisper_version": None,
+            "whisperx_version": None,
         }
+        try:
+            import importlib.metadata as _ilm
+
+            for key, dist_name in (
+                ("faster_whisper_version", "faster-whisper"),
+                ("whisperx_version", "whisperx"),
+            ):
+                try:
+                    info[key] = _ilm.version(dist_name)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
         try:
             import torch
 
@@ -372,6 +414,35 @@ def probe_torch_cuda(force_refresh: bool = False) -> Dict[str, Any]:
         except Exception:
             pass
 
+        if info["cuda_available"]:
+            try:
+                import ctranslate2
+
+                ct_count = int(ctranslate2.get_cuda_device_count())
+                if ct_count <= 0:
+                    info["ctranslate2_cuda_ok"] = False
+                    info["cuda_available"] = False
+                    info["cuda_error"] = (
+                        info["cuda_error"]
+                        or "CTranslate2 no detectó dispositivos CUDA activos."
+                    )
+                else:
+                    ctypes_cuda = sorted(ctranslate2.get_supported_compute_types("cuda"))
+                    info["ctranslate2_compute_types"] = ctypes_cuda
+                    info["ctranslate2_cuda_ok"] = bool(ctypes_cuda)
+                    if not ctypes_cuda:
+                        info["cuda_available"] = False
+                        info["cuda_error"] = (
+                            info["cuda_error"]
+                            or "CTranslate2 no reportó tipos de cómputo CUDA compatibles."
+                        )
+            except ModuleNotFoundError:
+                info["ctranslate2_cuda_ok"] = True
+            except Exception as ct_exc:
+                info["ctranslate2_cuda_ok"] = False
+                info["cuda_available"] = False
+                info["cuda_error"] = str(ct_exc)
+
         _TORCH_PROBE_CACHE = info
         return dict(info)
 
@@ -383,10 +454,15 @@ def compute_recommended_profile(
     compute_capability: Optional[str],
     ram_total_mb: int,
     cpu_cores: int,
+    supported_compute_types: Optional[Sequence[str]] = None,
+    faster_whisper_version: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute recommended WhisperX parameters based on detected hardware."""
+    """Compute recommended WhisperX parameters based on detected hardware and runtime capabilities."""
     cpu_threads = max(1, min(cpu_cores, 16))
     ram_gb = ram_total_mb / 1024.0 if ram_total_mb else 0.0
+
+    fw_ver = _parse_version_tuple(faster_whisper_version)
+    supports_turbo = fw_ver is None or fw_ver >= (1, 1, 0)
 
     if cuda_available:
         vram_gb = vram_total_mb / 1024.0 if vram_total_mb else 0.0
@@ -400,26 +476,30 @@ def compute_recommended_profile(
         supports_fp16 = sm_major >= 7
         is_blackwell_or_newer = sm_major >= 10
         if vram_gb >= 10.0 and supports_fp16:
+            ct = _pick_supported_compute_type("float16", supported_compute_types)
             return {
                 "device": "cuda",
                 "model": "large-v3",
-                "compute_type": "float16",
+                "compute_type": ct,
                 "batch_size": 16,
                 "cpu_threads": cpu_threads,
-                "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> large-v3 en float16 (batch 16)",
+                "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> large-v3 en {ct} (batch 16)",
             }
         if vram_gb >= 6.0 and supports_fp16:
+            ct = _pick_supported_compute_type("float16", supported_compute_types)
+            model_name = "large-v3-turbo" if supports_turbo else "medium"
             return {
                 "device": "cuda",
-                "model": "large-v3-turbo",
-                "compute_type": "float16",
+                "model": model_name,
+                "compute_type": ct,
                 "batch_size": 8,
                 "cpu_threads": cpu_threads,
-                "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> large-v3-turbo en float16 (batch 8)",
+                "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> {model_name} en {ct} (batch 8)",
             }
         if vram_gb >= 4.0:
             # Avoid int8 / int8_float16 on Blackwell (sm_100/sm_120) where older CTranslate2 cublas paths may reject int8
-            ct = "float16" if is_blackwell_or_newer else ("int8_float16" if supports_fp16 else "int8")
+            preferred_ct = "float16" if is_blackwell_or_newer else ("int8_float16" if supports_fp16 else "int8")
+            ct = _pick_supported_compute_type(preferred_ct, supported_compute_types)
             return {
                 "device": "cuda",
                 "model": "medium",
@@ -428,7 +508,8 @@ def compute_recommended_profile(
                 "cpu_threads": cpu_threads,
                 "reason": f"GPU CUDA con {vram_gb:.1f} GB VRAM -> medium en {ct} (batch 4)",
             }
-        small_ct = "float16" if is_blackwell_or_newer else "int8"
+        small_pref = "float16" if is_blackwell_or_newer else "int8"
+        small_ct = _pick_supported_compute_type(small_pref, supported_compute_types)
         return {
             "device": "cuda",
             "model": "small",

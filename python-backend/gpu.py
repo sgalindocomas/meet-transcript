@@ -93,6 +93,8 @@ class GpuMonitor:
                     compute_capability=compute_cap,
                     ram_total_mb=ram_total_mb,
                     cpu_cores=self._cpu_cores,
+                    supported_compute_types=torch_info.get("ctranslate2_compute_types"),
+                    faster_whisper_version=torch_info.get("faster_whisper_version"),
                 )
                 warning = build_no_gpu_warning(backend, total_mb, ffmpeg_available)
                 if torch_info["torch_installed"] and not torch_info["cuda_available"]:
@@ -157,6 +159,8 @@ class GpuMonitor:
                 compute_capability=torch_info["compute_capability"],
                 ram_total_mb=ram_total_mb,
                 cpu_cores=self._cpu_cores,
+                supported_compute_types=torch_info.get("ctranslate2_compute_types"),
+                faster_whisper_version=torch_info.get("faster_whisper_version"),
             )
             return {
                 "available": True,
